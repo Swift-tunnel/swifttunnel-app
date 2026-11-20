@@ -221,34 +221,44 @@ pub struct AuthClient {
     relay_usage: Option<std::sync::Arc<crate::vpn::player_usage::PlayerUsage>>,
 }
 
-fn build_http_client(use_system_proxy: bool) -> Result<Client, String> {
-    build_http_client_with_options(use_system_proxy, false)
-}
+/// Longest one TCP connect may take across all of a host's addresses.
+///
+/// The API host resolves to several Cloudflare addresses, and a network can
+/// silently drop one of them while reaching the others. Without a connect
+/// limit Windows spends about 21 s on the unreachable address before the
+/// connector tries the next one, which is longer than a relay ticket attempt
+/// may wait, so every renewal failed until the ticket expired. The connector
+/// splits this limit evenly between addresses of one family: with two IPv4
+/// addresses each gets 4 s, enough for Windows to resend a lost SYN once.
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
-fn build_http_client_with_options(
-    use_system_proxy: bool,
-    connect_backup: bool,
-) -> Result<Client, String> {
-    let mut builder = Client::builder()
+fn http_client_builder(use_system_proxy: bool) -> reqwest::ClientBuilder {
+    let builder = Client::builder()
         // Real build version (set at startup) so server logs/WAF can tell
         // client versions apart instead of the old hardcoded "0.1.0".
         .user_agent(format!("SwiftTunnel-Desktop/{}", client_version()))
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .use_native_tls();
 
-    if connect_backup {
-        builder = builder
-            .connect_timeout(Duration::from_secs(3))
+    if use_system_proxy {
+        builder
+    } else {
+        builder.no_proxy()
+    }
+}
+
+fn build_http_client(use_system_proxy: bool) -> Result<Client, String> {
+    finish_http_client(http_client_builder(use_system_proxy))
+}
+
+fn build_connect_http_client(use_system_proxy: bool) -> Result<Client, String> {
+    finish_http_client(
+        http_client_builder(use_system_proxy)
             .timeout(RELAY_TICKET_ATTEMPT_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never());
-    }
-
-    if !use_system_proxy {
-        builder = builder.no_proxy();
-    }
-
-    finish_http_client(builder)
+            .retry(reqwest::retry::never()),
+    )
 }
 
 fn finish_http_client(builder: reqwest::ClientBuilder) -> Result<Client, String> {
@@ -330,8 +340,8 @@ impl AuthClient {
         };
         static SYSTEM: OnceLock<Result<Client, String>> = OnceLock::new();
         static DIRECT: OnceLock<Result<Client, String>> = OnceLock::new();
-        let system = SYSTEM.get_or_init(|| build_http_client_with_options(true, true));
-        let direct = DIRECT.get_or_init(|| build_http_client_with_options(false, true));
+        let system = SYSTEM.get_or_init(|| build_connect_http_client(true));
+        let direct = DIRECT.get_or_init(|| build_connect_http_client(false));
         send_connect_post([system, direct], [API_HOSTS[0], backup], &build_request).await
     }
 
@@ -1208,14 +1218,16 @@ fn user_banned_error_from_body(body: &str) -> Option<AuthError> {
     )))
 }
 
-/// Default wait when a 429 arrives with no usable `Retry-After`.
 /// Longest one relay ticket request waits on one network path. The API
 /// answers in well under a second; a request still waiting after this is on a
 /// stalled connection, and a fresh attempt is the way through. The general 30 s
 /// client timeout let one stalled renewal use most of a ticket's lifetime.
+/// It must stay longer than one address's share of `HTTP_CONNECT_TIMEOUT`, so
+/// a request can still reach a second address after the first one is dropped.
 pub(crate) const RELAY_TICKET_ATTEMPT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(10);
 
+/// Default wait when a 429 arrives with no usable `Retry-After`.
 const DEFAULT_RETRY_AFTER_SECONDS: u64 = 60;
 
 /// Longest we will honour from `Retry-After`. A hostile or misconfigured
@@ -1367,6 +1379,56 @@ mod client_initialization_tests {
             403
         );
     }
+
+    #[test]
+    fn one_dropped_address_leaves_time_for_the_next_one() {
+        // Two IPv4 addresses share the connect limit. Each share must end
+        // before a ticket attempt does, and still allow one resent SYN
+        // (Windows resends after 3 s).
+        assert!(HTTP_CONNECT_TIMEOUT / 2 < RELAY_TICKET_ATTEMPT_TIMEOUT);
+        assert!(HTTP_CONNECT_TIMEOUT / 2 > Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn a_ticket_attempt_moves_past_an_address_that_never_answers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 2048];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await
+                    .unwrap();
+            })
+            .await
+        });
+        // 192.0.2.1 is reserved for documentation and never answers, like the
+        // website address one player's network silently dropped.
+        let client = http_client_builder(false)
+            .resolve_to_addrs(
+                "api.swifttunnel.test",
+                &[
+                    std::net::SocketAddr::from(([192, 0, 2, 1], port)),
+                    std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                ],
+            )
+            .build()
+            .unwrap();
+        let started = Instant::now();
+        let response = client
+            .get(format!("http://api.swifttunnel.test:{port}/"))
+            .timeout(RELAY_TICKET_ATTEMPT_TIMEOUT)
+            .send()
+            .await
+            .expect("the second address must be tried before the attempt times out");
+        assert_eq!(response.status(), 200);
+        assert!(started.elapsed() < RELAY_TICKET_ATTEMPT_TIMEOUT);
+        server.await.unwrap().unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -1412,7 +1474,7 @@ mod connect_backup_tests {
             backup,
             b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
         ));
-        let client = build_http_client_with_options(false, true);
+        let client = build_connect_http_client(false);
         let result = send_connect_post(
             [&client, &client],
             [&primary_url, &backup_url],
@@ -1433,7 +1495,7 @@ mod connect_backup_tests {
             let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let primary_url = format!("http://{}", primary.local_addr().unwrap());
             let fixture = tokio::spawn(reply_once(primary, wire));
-            let client = build_http_client_with_options(false, true);
+            let client = build_connect_http_client(false);
             let attempts = AtomicUsize::new(0);
             let result = send_connect_post(
                 [&client, &client],
@@ -1492,7 +1554,7 @@ mod connect_backup_tests {
             .no_proxy()
             .use_native_tls()
             .add_root_certificate(reqwest::Certificate::from_pem(&certificate).unwrap())
-            .connect_timeout(Duration::from_secs(3))
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
             .timeout(RELAY_TICKET_ATTEMPT_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
