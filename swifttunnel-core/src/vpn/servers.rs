@@ -309,9 +309,12 @@ pub async fn fetch_server_list() -> Result<ServerListResponse, String> {
 async fn fetch_server_list_with_proxy_budget(
     proxy_timeout: Duration,
 ) -> Result<ServerListResponse, String> {
-    let client = build_server_http_client(true)
+    let mut support = crate::support_log::Operation::start("relay_directory", "client_setup");
+    let client = support
+        .check(build_server_http_client(true))
         .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
-    let direct_client = build_server_http_client(false)
+    let direct_client = support
+        .check(build_server_http_client(false))
         .map_err(|e| format!("Failed to create direct HTTP client: {}", e))?;
 
     // Every host, not just the first. This is the request that decides whether
@@ -323,9 +326,11 @@ async fn fetch_server_list_with_proxy_budget(
 
     for base in crate::auth::http_client::api_hosts_in_order() {
         let url = format!("{base}{SERVERS_API_PATH}");
-        log::info!("Fetching server list from API: {url}");
+        log::debug!("Fetching server list from API: {url}");
 
-        match fetch_server_list_from_host(&client, &direct_client, &url, proxy_timeout).await {
+        match fetch_server_list_from_host(&client, &direct_client, &url, proxy_timeout, &mut support)
+            .await
+        {
             Ok(ok) => {
                 crate::auth::http_client::note_api_host_worked(base);
                 data = Some(ok);
@@ -334,11 +339,15 @@ async fn fetch_server_list_with_proxy_budget(
             Err(ServerListRequestError::Transport(error)) => {
                 failures.push(format!("{base}: {error}"))
             }
-            Err(ServerListRequestError::Rejected(error)) => return Err(error),
+            Err(ServerListRequestError::Rejected(error)) => {
+                support.fail("response_rejected");
+                return Err(error);
+            }
         }
     }
 
     let Some(data) = data else {
+        support.fail("transport_failed");
         return Err(format!(
             "Failed to fetch server list: {}",
             failures.join(" | ")
@@ -359,6 +368,7 @@ async fn fetch_server_list_with_proxy_budget(
         log::warn!("Failed to save server list to cache: {}", e);
     }
 
+    support.complete("loaded_from_api");
     Ok(data)
 }
 
@@ -372,20 +382,40 @@ async fn request_server_list(
     client: &reqwest::Client,
     url: &str,
     timeout: Duration,
+    operation_id: u64,
+    path: &'static str,
 ) -> Result<ServerListResponse, ServerListRequestError> {
-    tokio::time::timeout(timeout, async {
+    let start = Instant::now();
+    let mut http_status = 0; // Zero until an HTTP response arrives.
+    let mut peer_family = "unknown";
+    let mut outcome = "timed_out";
+    let result = tokio::time::timeout(timeout, async {
         let response = client.get(url).send().await.map_err(|error| {
-            ServerListRequestError::Transport(crate::utils::describe_error_chain(&error))
+            let detail = crate::utils::describe_error_chain(&error);
+            outcome = directory_transport_outcome(&detail, error.is_timeout(), error.is_connect());
+            ServerListRequestError::Transport(detail)
         })?;
+        http_status = response.status().as_u16();
+        peer_family = match response.remote_addr() {
+            Some(std::net::SocketAddr::V4(_)) => "ipv4",
+            Some(std::net::SocketAddr::V6(_)) => "ipv6",
+            None => "unknown",
+        };
         if !response.status().is_success() {
+            outcome = "http_rejected";
             return Err(ServerListRequestError::Rejected(format!(
                 "API returned error status: {}",
                 response.status()
             )));
         }
-        crate::http_body::read_json_bounded(response, SERVER_RESPONSE_LIMIT, "server list")
+        let data = crate::http_body::read_json_bounded(response, SERVER_RESPONSE_LIMIT, "server list")
             .await
-            .map_err(ServerListRequestError::Rejected)
+            .map_err(|error| {
+                outcome = "body_unreadable";
+                ServerListRequestError::Rejected(error)
+            })?;
+        outcome = "response_ok";
+        Ok(data)
     })
     .await
     .map_err(|_| {
@@ -393,7 +423,41 @@ async fn request_server_list(
             "Server list request timed out after {}s",
             timeout.as_secs_f64()
         ))
-    })?
+    })
+    .and_then(|result| result);
+    let level = if result.is_ok() {
+        log::Level::Info
+    } else {
+        log::Level::Warn
+    };
+    log::log!(
+        level,
+        "[support] op=relay_directory pid={} id={operation_id} event=http_attempt path={path} outcome={outcome} http_status={http_status} peer_family={peer_family} elapsed_ms={}",
+        std::process::id(),
+        start.elapsed().as_millis()
+    );
+    result
+}
+
+fn directory_transport_outcome(detail: &str, timed_out: bool, connecting: bool) -> &'static str {
+    if timed_out {
+        return "timed_out";
+    }
+    let detail = detail.to_ascii_lowercase();
+    if detail.contains("0x80090308")
+        || detail.contains("sec_e_invalid_token")
+        || detail.contains("os error -2146893048)")
+    {
+        "tls_invalid_token"
+    } else if detail.contains("os error 10013)") || detail.contains("wsaeacces") {
+        "socket_access_denied"
+    } else if detail.contains("dns error") {
+        "dns_failed"
+    } else if connecting {
+        "connect_failed"
+    } else {
+        "transport_failed"
+    }
 }
 
 async fn fetch_server_list_from_host(
@@ -401,15 +465,24 @@ async fn fetch_server_list_from_host(
     direct_client: &reqwest::Client,
     url: &str,
     proxy_timeout: Duration,
+    support: &mut crate::support_log::Operation,
 ) -> Result<ServerListResponse, ServerListRequestError> {
-    let error = match request_server_list(system_client, url, proxy_timeout).await {
+    support.stage("system_path");
+    let error = match request_server_list(system_client, url, proxy_timeout, support.id(), "system").await {
         Err(ServerListRequestError::Transport(error)) => error,
         result => return result,
     };
-    log::warn!(
-        "Server list fetch failed through the system network path: {error}. Retrying direct."
-    );
-    match request_server_list(direct_client, url, SERVER_REQUEST_TIMEOUT).await {
+    log::debug!("System path for the relay directory failed: {error}");
+    support.stage("without_proxy");
+    match request_server_list(
+        direct_client,
+        url,
+        SERVER_REQUEST_TIMEOUT,
+        support.id(),
+        "without_proxy",
+    )
+    .await
+    {
         Err(ServerListRequestError::Transport(direct_error)) => {
             Err(ServerListRequestError::Transport(format!(
                 "{error}. Direct retry also failed: {direct_error}"
@@ -746,6 +819,18 @@ impl std::fmt::Display for ServerListSource {
     }
 }
 
+impl ServerListSource {
+    pub(super) fn support_label(&self) -> &'static str {
+        match self {
+            Self::Loading => "loading",
+            Self::Api => "api",
+            Self::Cache => "cache",
+            Self::StaleCache => "stale_cache",
+            Self::Error(_) => "load_failed",
+        }
+    }
+}
+
 /// Dynamic server list manager for GUI usage
 pub struct DynamicServerList {
     pub servers: Vec<DynamicServerInfo>,
@@ -928,6 +1013,23 @@ impl DynamicServerList {
 mod tests {
     use super::*;
 
+    #[test]
+    fn directory_tls_failure_is_distinct_from_dns_and_windows_socket_denial() {
+        for detail in [
+            "The token supplied to the function is invalid (os error -2146893048)",
+            "schannel: SEC_E_INVALID_TOKEN (0x80090308)",
+        ] {
+            assert_eq!(directory_transport_outcome(detail, false, true), "tls_invalid_token");
+        }
+        assert_eq!(directory_transport_outcome("DNS error", false, true), "dns_failed");
+        assert_eq!(
+            directory_transport_outcome("socket failure (os error 10013)", false, true),
+            "socket_access_denied"
+        );
+        assert_eq!(directory_transport_outcome("", true, true), "timed_out");
+        assert_eq!(directory_transport_outcome("", false, true), "connect_failed");
+    }
+
     async fn serve_one_list_request(
         response: String,
         keep_open: bool,
@@ -966,6 +1068,7 @@ mod tests {
                 .build()
                 .unwrap();
             let direct = reqwest::Client::builder().no_proxy().build().unwrap();
+            let mut support = crate::support_log::Operation::start("fixture", "client_setup");
             let result = tokio::time::timeout(
                 Duration::from_secs(2),
                 fetch_server_list_from_host(
@@ -973,6 +1076,7 @@ mod tests {
                     &direct,
                     &format!("http://{origin}"),
                     Duration::from_millis(200),
+                    &mut support,
                 ),
             )
             .await;
@@ -996,11 +1100,13 @@ mod tests {
             .build()
             .unwrap();
         let direct = reqwest::Client::builder().no_proxy().build().unwrap();
+        let mut support = crate::support_log::Operation::start("fixture", "client_setup");
         let result = fetch_server_list_from_host(
             &system,
             &direct,
             &format!("http://{}", origin.local_addr().unwrap()),
             Duration::from_secs(2),
+            &mut support,
         )
         .await;
         proxy_worker.abort();

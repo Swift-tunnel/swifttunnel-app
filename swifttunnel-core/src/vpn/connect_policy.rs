@@ -208,6 +208,15 @@ pub fn connect_candidates(
     manual: Option<&crate::settings::ManualRelay>,
 ) -> Result<(String, Vec<(String, SocketAddr, Option<u32>)>), String> {
     let mut available = build_available_servers(sl);
+    log::info!(
+        "[support] op=tunnel_connect pid={} event=directory_snapshot source={} regions={} listed_relays={} usable_relays={} manual_relay={}",
+        std::process::id(),
+        sl.source.support_label(),
+        sl.regions().len(),
+        sl.servers().len(),
+        available.len(),
+        manual.is_some() && !auto_routing,
+    );
     if let Some(manual) = manual.filter(|_| !auto_routing) {
         let valid = manual.region == requested_region
             && sl.servers_in_region(requested_region).iter().any(|server| {

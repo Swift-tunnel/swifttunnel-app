@@ -1689,7 +1689,11 @@ impl VpnConnection {
                     "Selected region '{}' is unavailable in server list",
                     region
                 ));
-                support.fail("region_unavailable");
+                support.fail(if available_servers.is_empty() {
+                    "no_usable_relay_candidates"
+                } else {
+                    "region_unavailable"
+                });
                 self.set_state(ConnectionState::Error(super::user_friendly_error(&error)))
                     .await;
                 return Err(error);
@@ -2148,6 +2152,7 @@ impl VpnConnection {
                     relay.switch_relay(*candidate_addr);
                 }
 
+                support.stage("relay_ticket");
                 let ticket_result = async {
                     let token = match self.auth_manager.as_ref() {
                         Some(auth) => {
@@ -2219,6 +2224,7 @@ impl VpnConnection {
                     candidate_queue_full_mode
                 );
 
+                support.stage("relay_udp_auth");
                 match relay.authenticate_with_ticket(&ticket.token) {
                     Ok(Some(status)) if status.is_authenticated() => {
                         relay_auth_mode = "authenticated".to_string();
@@ -2335,6 +2341,7 @@ impl VpnConnection {
                     log::warn!("V3: Falling back to legacy relay mode after candidate exhaustion");
                 }
 
+                support.stage("relay_preflight");
                 match select_candidate_after_preflight(&attempt_results) {
                     Ok((fallback_region, fallback_addr, fallback_queue_mode)) => {
                         let policy_known = attempt_results
