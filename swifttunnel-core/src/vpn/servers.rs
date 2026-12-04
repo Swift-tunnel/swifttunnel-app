@@ -19,6 +19,7 @@ const SERVER_CACHE_LIMIT: usize = 4 * 1024 * 1024;
 const SERVER_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_PROXY_TIMEOUT: Duration = Duration::from_secs(2);
+const CONNECT_BACKUP_REFRESH_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Cache TTL in seconds (1 hour)
 const CACHE_TTL_SECONDS: i64 = 3600;
@@ -42,6 +43,7 @@ fn build_server_http_client(use_system_proxy: bool) -> Result<reqwest::Client, r
     let mut builder = reqwest::Client::builder()
         .user_agent("SwiftTunnel-Desktop/0.1.0")
         .timeout(SERVER_REQUEST_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
         .use_native_tls();
 
     if !use_system_proxy {
@@ -303,11 +305,11 @@ fn save_servers_to_cache_at(
 
 /// Fetch server list from API
 pub async fn fetch_server_list() -> Result<ServerListResponse, String> {
-    fetch_server_list_with_proxy_budget(SERVER_REQUEST_TIMEOUT).await
+    fetch_server_list_with_budgets([SERVER_REQUEST_TIMEOUT; 2]).await
 }
 
-async fn fetch_server_list_with_proxy_budget(
-    proxy_timeout: Duration,
+async fn fetch_server_list_with_budgets(
+    budgets: [Duration; 2],
 ) -> Result<ServerListResponse, String> {
     let mut support = crate::support_log::Operation::start("relay_directory", "client_setup");
     let client = support
@@ -317,51 +319,21 @@ async fn fetch_server_list_with_proxy_budget(
         .check(build_server_http_client(false))
         .map_err(|e| format!("Failed to create direct HTTP client: {}", e))?;
 
-    // Every host, not just the first. This is the request that decides whether
-    // the app has anything to show at all, so it gets the same treatment as the
-    // auth client: a hostname a filter objects to must not be the only one we
-    // know. See `API_HOSTS` in `auth::http_client`.
-    let mut failures: Vec<String> = Vec::new();
-    let mut data = None;
-
-    for base in crate::auth::http_client::api_hosts_in_order()
+    let hosts = crate::auth::http_client::api_hosts_in_order()
         .into_iter()
-        .chain(crate::auth::http_client::connect_backup_api_host())
-    {
-        let url = format!("{base}{SERVERS_API_PATH}");
-        log::debug!("Fetching server list from API: {url}");
-
-        match fetch_server_list_from_host(
-            &client,
-            &direct_client,
-            &url,
-            proxy_timeout,
-            &mut support,
-        )
+        .chain(crate::auth::http_client::connect_backup_api_host());
+    let data = fetch_server_list_from_hosts(&client, &direct_client, hosts, budgets, &mut support)
         .await
-        {
-            Ok(ok) => {
-                crate::auth::http_client::note_api_host_worked(base);
-                data = Some(ok);
-                break;
-            }
-            Err(ServerListRequestError::Transport(error)) => {
-                failures.push(format!("{base}: {error}"))
-            }
-            Err(ServerListRequestError::Rejected(error)) => {
+        .map_err(|error| match error {
+            ServerListRequestError::Rejected(detail) => {
                 support.fail("response_rejected");
-                return Err(error);
+                detail
             }
-        }
-    }
-
-    let Some(data) = data else {
-        support.fail("transport_failed");
-        return Err(format!(
-            "Failed to fetch server list: {}",
-            failures.join(" | ")
-        ));
-    };
+            ServerListRequestError::Transport { detail, .. } => {
+                support.fail("transport_failed");
+                format!("Failed to fetch server list: {detail}")
+            }
+        })?;
 
     log::info!(
         "Fetched {} servers and {} regions from API (version: {})",
@@ -372,18 +344,56 @@ async fn fetch_server_list_with_proxy_budget(
 
     record_relay_load(&data.servers);
 
-    // Save to cache
     if let Err(e) = save_servers_to_cache(&data) {
         log::warn!("Failed to save server list to cache: {}", e);
     }
-
     support.complete("loaded_from_api");
     Ok(data)
 }
 
+async fn fetch_server_list_from_hosts<'a>(
+    client: &reqwest::Client,
+    direct_client: &reqwest::Client,
+    hosts: impl IntoIterator<Item = &'a str>,
+    budgets: [Duration; 2],
+    support: &mut crate::support_log::Operation,
+) -> Result<ServerListResponse, ServerListRequestError> {
+    let mut failures = Vec::new();
+    for base in hosts {
+        let url = format!("{base}{SERVERS_API_PATH}");
+        log::debug!("Fetching server list from API: {url}");
+        match fetch_server_list_from_host(client, direct_client, &url, budgets, support).await {
+            Ok(data) => {
+                crate::auth::http_client::note_api_host_worked(base);
+                return Ok(data);
+            }
+            Err(ServerListRequestError::Transport {
+                detail,
+                received_response: false,
+            }) => {
+                failures.push(format!("{base}: {detail}"));
+            }
+            Err(ServerListRequestError::Transport {
+                detail,
+                received_response: true,
+            }) => {
+                return Err(ServerListRequestError::Rejected(detail));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(ServerListRequestError::Transport {
+        detail: failures.join(" | "),
+        received_response: false,
+    })
+}
+
 #[derive(Debug)]
 enum ServerListRequestError {
-    Transport(String),
+    Transport {
+        detail: String,
+        received_response: bool,
+    },
     Rejected(String),
 }
 
@@ -402,7 +412,10 @@ async fn request_server_list(
         let response = client.get(url).send().await.map_err(|error| {
             let detail = crate::utils::describe_error_chain(&error);
             outcome = directory_transport_outcome(&detail, error.is_timeout(), error.is_connect());
-            ServerListRequestError::Transport(detail)
+            ServerListRequestError::Transport {
+                detail,
+                received_response: false,
+            }
         })?;
         http_status = response.status().as_u16();
         peer_family = match response.remote_addr() {
@@ -417,21 +430,29 @@ async fn request_server_list(
                 response.status()
             )));
         }
-        let data = crate::http_body::read_json_bounded(response, SERVER_RESPONSE_LIMIT, "server list")
-            .await
-            .map_err(|error| {
-                outcome = "body_unreadable";
-                ServerListRequestError::Rejected(error)
-            })?;
+        let data =
+            crate::http_body::read_json_bounded(response, SERVER_RESPONSE_LIMIT, "server list")
+                .await
+                .map_err(|error| {
+                    outcome = "body_unreadable";
+                    ServerListRequestError::Rejected(error)
+                })?;
         outcome = "response_ok";
         Ok(data)
     })
     .await
     .map_err(|_| {
-        ServerListRequestError::Transport(format!(
-            "Server list request timed out after {}s",
-            timeout.as_secs_f64()
-        ))
+        let received_response = http_status != 0;
+        if received_response {
+            outcome = "body_timed_out";
+        }
+        ServerListRequestError::Transport {
+            detail: format!(
+                "Server list request timed out after {}s",
+                timeout.as_secs_f64()
+            ),
+            received_response,
+        }
     })
     .and_then(|result| result);
     let level = if result.is_ok() {
@@ -473,12 +494,23 @@ async fn fetch_server_list_from_host(
     system_client: &reqwest::Client,
     direct_client: &reqwest::Client,
     url: &str,
-    proxy_timeout: Duration,
+    [proxy_timeout, direct_timeout]: [Duration; 2],
     support: &mut crate::support_log::Operation,
 ) -> Result<ServerListResponse, ServerListRequestError> {
     support.stage("system_path");
-    let error = match request_server_list(system_client, url, proxy_timeout, support.id(), "system").await {
-        Err(ServerListRequestError::Transport(error)) => error,
+    let (error, proxy_responded) = match request_server_list(
+        system_client,
+        url,
+        proxy_timeout,
+        support.id(),
+        "system",
+    )
+    .await
+    {
+        Err(ServerListRequestError::Transport {
+            detail,
+            received_response,
+        }) => (detail, received_response),
         result => return result,
     };
     log::debug!("System path for the relay directory failed: {error}");
@@ -486,17 +518,19 @@ async fn fetch_server_list_from_host(
     match request_server_list(
         direct_client,
         url,
-        SERVER_REQUEST_TIMEOUT,
+        direct_timeout,
         support.id(),
         "without_proxy",
     )
     .await
     {
-        Err(ServerListRequestError::Transport(direct_error)) => {
-            Err(ServerListRequestError::Transport(format!(
-                "{error}. Direct retry also failed: {direct_error}"
-            )))
-        }
+        Err(ServerListRequestError::Transport {
+            detail,
+            received_response,
+        }) => Err(ServerListRequestError::Transport {
+            detail: format!("{error}. Direct retry also failed: {detail}"),
+            received_response: proxy_responded || received_response,
+        }),
         result => result,
     }
 }
@@ -506,9 +540,15 @@ async fn fetch_server_list_from_host(
 pub async fn fetch_server_list_for_connect() -> Result<ServerListResponse, String> {
     // Leave part of the overall budget for the direct retry, even if the
     // proxy has sent headers and then stopped forwarding the response body.
+    let (total, direct) = if crate::auth::http_client::connect_backup_api_host().is_some() {
+        // Bound each primary attempt so the backup gets a chance on a black-holed host.
+        (CONNECT_BACKUP_REFRESH_TIMEOUT, CONNECT_PROXY_TIMEOUT)
+    } else {
+        (CONNECT_REFRESH_TIMEOUT, SERVER_REQUEST_TIMEOUT)
+    };
     tokio::time::timeout(
-        CONNECT_REFRESH_TIMEOUT,
-        fetch_server_list_with_proxy_budget(CONNECT_PROXY_TIMEOUT),
+        total,
+        fetch_server_list_with_budgets([CONNECT_PROXY_TIMEOUT, direct]),
     )
     .await
     .map_err(|_| "Server list refresh timed out".to_string())?
@@ -1084,7 +1124,7 @@ mod tests {
                     &system,
                     &direct,
                     &format!("http://{origin}"),
-                    Duration::from_millis(200),
+                    [Duration::from_millis(200), SERVER_REQUEST_TIMEOUT],
                     &mut support,
                 ),
             )
@@ -1114,7 +1154,7 @@ mod tests {
             &system,
             &direct,
             &format!("http://{}", origin.local_addr().unwrap()),
-            Duration::from_secs(2),
+            [Duration::from_secs(2), SERVER_REQUEST_TIMEOUT],
             &mut support,
         )
         .await;
@@ -1127,6 +1167,110 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn directory_backup_is_used_after_both_primary_paths_fail() {
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_url = format!("http://{}", primary.local_addr().unwrap());
+        drop(primary);
+        let body = r#"{"servers":[],"regions":[],"version":"backup"}"#;
+        let (backup, worker) = serve_one_list_request(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+            false,
+        )
+        .await;
+        let client = build_server_http_client(false).unwrap();
+        let mut support = crate::support_log::Operation::start("fixture", "client_setup");
+        let result = fetch_server_list_from_hosts(
+            &client,
+            &client,
+            [primary_url.as_str(), &format!("http://{backup}")],
+            [Duration::from_secs(1); 2],
+            &mut support,
+        )
+        .await;
+        assert_eq!(result.unwrap().version, "backup");
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn directory_backup_is_skipped_after_primary_http_responses() {
+        let client = build_server_http_client(false).unwrap();
+        let backup = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup_url = format!("http://{}", backup.local_addr().unwrap());
+        for (status, details) in [
+            ("302 Found", format!("Location: {backup_url}\r\n")),
+            ("403 Forbidden", String::new()),
+            ("429 Too Many Requests", String::new()),
+            ("503 Service Unavailable", String::new()),
+        ] {
+            let (primary, worker) = serve_one_list_request(
+                format!("HTTP/1.1 {status}\r\n{details}Content-Length: 0\r\n\r\n"),
+                false,
+            )
+            .await;
+            let mut support = crate::support_log::Operation::start("fixture", "client_setup");
+            let result = fetch_server_list_from_hosts(
+                &client,
+                &client,
+                [&format!("http://{primary}")[..], &backup_url],
+                [Duration::from_secs(1); 2],
+                &mut support,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(ServerListRequestError::Rejected(detail)) if detail.contains(status))
+            );
+            worker.await.unwrap();
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), backup.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn directory_body_stall_allows_direct_retry_but_never_backup() {
+        let (proxy, proxy_worker) = serve_one_list_request(
+            "HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\n{".into(),
+            true,
+        )
+        .await;
+        let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_url = format!("http://{}", primary.local_addr().unwrap());
+        drop(primary);
+        let backup = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let system = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(format!("http://{proxy}")).unwrap())
+            .build()
+            .unwrap();
+        let direct = build_server_http_client(false).unwrap();
+        let mut support = crate::support_log::Operation::start("fixture", "client_setup");
+        let result = fetch_server_list_from_hosts(
+            &system,
+            &direct,
+            [
+                primary_url.as_str(),
+                &format!("http://{}", backup.local_addr().unwrap()),
+            ],
+            [Duration::from_millis(200); 2],
+            &mut support,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ServerListRequestError::Rejected(detail)) if detail.contains("Direct retry also failed"))
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), backup.accept())
+                .await
+                .is_err()
+        );
+        proxy_worker.abort();
     }
 
     #[cfg(windows)]
