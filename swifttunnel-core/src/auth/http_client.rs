@@ -1452,6 +1452,136 @@ mod connect_backup_tests {
             fixture.await.unwrap();
         }
     }
+
+    #[tokio::test]
+    #[ignore = "requires the isolated Connect backup staging harness"]
+    async fn connect_backup_staging_windows() {
+        use crate::vpn::udp_relay::{RelayHealthState, UdpRelay};
+        use std::net::SocketAddr;
+
+        fn loopback_url(env: &str) -> String {
+            let url = reqwest::Url::parse(&std::env::var(env).unwrap()).unwrap();
+            assert_eq!(url.scheme(), "https");
+            assert_eq!(url.host_str(), Some("127.0.0.1"));
+            assert_ne!(url.port(), None);
+            url.to_string().trim_end_matches('/').to_owned()
+        }
+
+        async fn verify_pong(relay: &UdpRelay) {
+            // Keepalives update liveness, while the ping sample counter only
+            // tracks separately scheduled telemetry probes.
+            relay
+                .relay_health_arc()
+                .store(RelayHealthState::Stale as u8, Ordering::Relaxed);
+            relay.send_keepalive_now().unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let mut frame = [0; 1600];
+                while relay.relay_health() != RelayHealthState::Healthy {
+                    relay.receive_inbound_payload(&mut frame).unwrap();
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("authenticated relay did not return a PONG");
+        }
+
+        let primary = loopback_url("SWIFT_STAGE_PRIMARY");
+        let backup = loopback_url("SWIFT_STAGE_BACKUP");
+        let certificate = std::fs::read(std::env::var_os("SWIFT_STAGE_CA").unwrap()).unwrap();
+        let client = Ok(Client::builder()
+            .no_proxy()
+            .use_native_tls()
+            .add_root_certificate(reqwest::Certificate::from_pem(&certificate).unwrap())
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(RELAY_TICKET_ATTEMPT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .build()
+            .unwrap());
+        let addr: SocketAddr = std::env::var("SWIFT_STAGE_RELAY").unwrap().parse().unwrap();
+        assert!(addr.ip().is_loopback());
+        let relay = UdpRelay::new(addr).unwrap();
+        let session = relay.session_id_hex();
+        let healthy = std::env::var("SWIFT_STAGE_HEALTHY").is_ok_and(|value| value == "1");
+        let request_ticket = |request_id: &'static str| {
+            let hosts = [primary.as_str(), backup.as_str()];
+            let session = session.as_str();
+            let request_id = format!("{session}-{request_id}");
+            let build = move |http: &Client, host: &str| {
+                http.post(format!("{host}/api/vpn/relay-ticket"))
+                    .bearer_auth("fixture-stage-ok")
+                    .header("X-SwiftTunnel-Version", "3.9.10")
+                    .json(&json!({
+                        "server_region": "local-test",
+                        "session_id": &session,
+                        "request_id": request_id,
+                    }))
+            };
+            let client = &client;
+            async move {
+                let response = send_connect_post([client, client], hosts, &build)
+                    .await
+                    .unwrap();
+                assert_eq!(response.status().as_u16(), 200, "staging ticket rejected");
+                read_auth_json::<RelayTicketResponse>(response, "staging ticket")
+                    .await
+                    .unwrap()
+            }
+        };
+        let ticket = request_ticket("staging-initial").await;
+        assert!(ticket.auth_required);
+        assert!(
+            relay
+                .authenticate_with_ticket(&ticket.token)
+                .unwrap()
+                .is_some_and(|ack| ack.is_authenticated())
+        );
+        verify_pong(&relay).await;
+        println!("Initial signed ticket accepted and relay PONG returned.");
+        if healthy {
+            return;
+        }
+
+        // Keep the same UDP session connected through the normal two-minute renewal interval.
+        let renew_at = tokio::time::Instant::now() + Duration::from_secs(120);
+        for _ in 0..12 {
+            tokio::time::sleep_until(
+                (tokio::time::Instant::now() + Duration::from_secs(10)).min(renew_at),
+            )
+            .await;
+            verify_pong(&relay).await;
+        }
+        let renewal = request_ticket("staging-renewal").await;
+        assert_ne!(renewal.token, ticket.token);
+        assert!(renewal.expires_at > ticket.expires_at);
+        let result = tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::select! {
+                result = relay.authenticate_addr_with_ticket(&renewal.token, addr) => result,
+                _ = async {
+                    let mut frame = [0; 1600];
+                    loop {
+                        relay.receive_inbound_payload(&mut frame).unwrap();
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                } => unreachable!(),
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.is_some_and(|ack| ack.is_authenticated()));
+        verify_pong(&relay).await;
+        println!("Signed renewal accepted on the same UDP session and relay PONG returned.");
+        let released = send_connect_post([&client, &client], [&primary, &backup], &|http, host| {
+            http.post(format!("{host}/api/vpn/relay-release"))
+                .bearer_auth("fixture-stage-ok")
+                .header("X-SwiftTunnel-Version", "3.9.10")
+                .json(&json!({}))
+        })
+        .await
+        .unwrap();
+        assert_eq!(released.status().as_u16(), 200);
+    }
 }
 
 #[cfg(test)]
