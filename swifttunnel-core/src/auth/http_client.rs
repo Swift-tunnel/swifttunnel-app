@@ -96,6 +96,12 @@ struct ApiErrorResponse {
 /// has to keep talking to the same database.
 const API_HOSTS: &[&str] = &["https://www.swifttunnel.net"];
 
+/// Compiled in only for a build prepared for the staged Connect ingress.
+pub(crate) fn connect_backup_api_host() -> Option<&'static str> {
+    (option_env!("SWIFTTUNNEL_CONNECT_BACKUP") == Some("1"))
+        .then_some("https://connect-backup.realorbice.workers.dev")
+}
+
 /// Index into [`API_HOSTS`] that last completed a request.
 ///
 /// Without this, every user behind a filter pays the full failure of host one
@@ -190,7 +196,7 @@ pub fn update_required_message() -> Option<String> {
 /// Only our API enforces the minimum app version. A successful Supabase
 /// sign-in/refresh says nothing about whether our server accepts this build.
 fn note_server_served_us(base: &str) {
-    if !API_HOSTS.contains(&base) {
+    if !API_HOSTS.contains(&base) && connect_backup_api_host() != Some(base) {
         return;
     }
     // Cheap read first. This runs on every successful request and the lock is
@@ -216,12 +222,27 @@ pub struct AuthClient {
 }
 
 fn build_http_client(use_system_proxy: bool) -> Result<Client, String> {
+    build_http_client_with_options(use_system_proxy, false)
+}
+
+fn build_http_client_with_options(
+    use_system_proxy: bool,
+    connect_backup: bool,
+) -> Result<Client, String> {
     let mut builder = Client::builder()
         // Real build version (set at startup) so server logs/WAF can tell
         // client versions apart instead of the old hardcoded "0.1.0".
         .user_agent(format!("SwiftTunnel-Desktop/{}", client_version()))
         .timeout(std::time::Duration::from_secs(30))
         .use_native_tls();
+
+    if connect_backup {
+        builder = builder
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(RELAY_TICKET_ATTEMPT_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
+    }
 
     if !use_system_proxy {
         builder = builder.no_proxy();
@@ -254,7 +275,66 @@ where
         .map_err(|error| crate::utils::describe_error_chain(&error))
 }
 
+async fn send_connect_post<F>(
+    clients: [&Result<Client, String>; 2],
+    hosts: [&str; 2],
+    build_request: &F,
+) -> Result<reqwest::Response, AuthError>
+where
+    F: Fn(&Client, &str) -> reqwest::RequestBuilder,
+{
+    let mut failures = Vec::new();
+    for host in hosts {
+        for client in clients {
+            let client = match client {
+                Ok(client) => client,
+                Err(error) => {
+                    failures.push(format!("{host}: {error}"));
+                    continue;
+                }
+            };
+            match build_request(client, host).send().await {
+                Ok(response) => {
+                    if response.status().is_success() {
+                        note_server_served_us(host);
+                    }
+                    return Ok(response);
+                }
+                Err(error) if error.is_connect() => {
+                    failures.push(crate::utils::describe_error_chain(&error));
+                }
+                Err(error) => {
+                    // A response timeout or a dropped socket can follow a
+                    // successful POST. Do not resend it to another path.
+                    return Err(AuthError::NetworkError(crate::utils::describe_error_chain(
+                        &error,
+                    )));
+                }
+            }
+        }
+    }
+    Err(AuthError::NetworkError(failures.join(" | ")))
+}
+
 impl AuthClient {
+    async fn send_relay_control_request<F>(
+        &self,
+        label: &str,
+        build_request: F,
+    ) -> Result<reqwest::Response, AuthError>
+    where
+        F: Fn(&Client, &str) -> reqwest::RequestBuilder,
+    {
+        let Some(backup) = connect_backup_api_host() else {
+            return self.send_with_network_fallback(label, build_request).await;
+        };
+        static SYSTEM: OnceLock<Result<Client, String>> = OnceLock::new();
+        static DIRECT: OnceLock<Result<Client, String>> = OnceLock::new();
+        let system = SYSTEM.get_or_init(|| build_http_client_with_options(true, true));
+        let direct = DIRECT.get_or_init(|| build_http_client_with_options(false, true));
+        send_connect_post([system, direct], [API_HOSTS[0], backup], &build_request).await
+    }
+
     #[cfg(test)]
     pub(super) fn unavailable_for_test() -> Self {
         Self {
@@ -679,10 +759,10 @@ impl AuthClient {
         let path = "/api/vpn/relay-release";
 
         let response = self
-            .send_with_network_fallback("relay release", |client, base| {
+            .send_relay_control_request("relay release", |client, base| {
                 let url = format!("{base}{path}");
                 self.add_relay_usage_header(self.add_common_headers(client.post(&url)))
-                    .header("Authorization", format!("Bearer {}", access_token))
+                    .bearer_auth(access_token)
                     .header("X-SwiftTunnel-Relay-Lease", "1")
                     .header("Content-Type", "application/json")
                     .json(&json!({}))
@@ -726,11 +806,11 @@ impl AuthClient {
         );
 
         let response = self
-            .send_with_network_fallback("relay ticket", |client, base| {
+            .send_relay_control_request("relay ticket", |client, base| {
                 let url = format!("{base}{path}");
                 self.add_relay_usage_header(self.add_common_headers(client.post(&url)))
                     .timeout(RELAY_TICKET_ATTEMPT_TIMEOUT)
-                    .header("Authorization", format!("Bearer {}", access_token))
+                    .bearer_auth(access_token)
                     .header("Content-Type", "application/json")
                     .json(&json!({
                         "server_region": server_region,
@@ -1286,6 +1366,91 @@ mod client_initialization_tests {
             response_with_primary(false, "403 Forbidden").await.status(),
             403
         );
+    }
+}
+
+#[cfg(test)]
+mod connect_backup_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn reply_once(listener: TcpListener, response: &'static [u8]) {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(socket.read(&mut request).await.unwrap() > 0);
+            socket.write_all(response).await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_backup_uses_next_host_after_tls_connection_failure() {
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_url = format!("https://{}", primary.local_addr().unwrap());
+        let backup_url = format!("http://{}", backup.local_addr().unwrap());
+        let failure = tokio::spawn(async move {
+            for _ in 0..2 {
+                tokio::time::timeout(Duration::from_secs(4), async {
+                    let (mut socket, _) = primary.accept().await.unwrap();
+                    let mut handshake = [0; 1024];
+                    assert!(socket.read(&mut handshake).await.unwrap() > 0);
+                    socket
+                        .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                        .await
+                        .unwrap();
+                })
+                .await
+                .unwrap();
+            }
+        });
+        let success = tokio::spawn(reply_once(
+            backup,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        ));
+        let client = build_http_client_with_options(false, true);
+        let result = send_connect_post(
+            [&client, &client],
+            [&primary_url, &backup_url],
+            &|client, host| client.post(host).bearer_auth("fixture-token"),
+        )
+        .await;
+        assert_eq!(result.unwrap().status(), 200);
+        failure.await.unwrap();
+        success.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_backup_never_replays_a_submission_after_an_http_or_socket_response() {
+        let denied =
+            &b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 30\r\nContent-Length: 0\r\n\r\n"[..];
+        let redirect = &b"HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:1/other\r\nContent-Length: 0\r\n\r\n"[..];
+        for (wire, status) in [(denied, Some(429)), (redirect, Some(307)), (&b""[..], None)] {
+            let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let primary_url = format!("http://{}", primary.local_addr().unwrap());
+            let fixture = tokio::spawn(reply_once(primary, wire));
+            let client = build_http_client_with_options(false, true);
+            let attempts = AtomicUsize::new(0);
+            let result = send_connect_post(
+                [&client, &client],
+                [&primary_url, "http://127.0.0.1:1"],
+                &|client, host| {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    client.post(host).bearer_auth("fixture-token").body("{}")
+                },
+            )
+            .await;
+            assert_eq!(
+                result.ok().map(|response| response.status().as_u16()),
+                status
+            );
+            assert_eq!(attempts.load(Ordering::Relaxed), 1);
+            fixture.await.unwrap();
+        }
     }
 }
 

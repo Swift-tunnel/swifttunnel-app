@@ -324,12 +324,21 @@ async fn fetch_server_list_with_proxy_budget(
     let mut failures: Vec<String> = Vec::new();
     let mut data = None;
 
-    for base in crate::auth::http_client::api_hosts_in_order() {
+    for base in crate::auth::http_client::api_hosts_in_order()
+        .into_iter()
+        .chain(crate::auth::http_client::connect_backup_api_host())
+    {
         let url = format!("{base}{SERVERS_API_PATH}");
         log::debug!("Fetching server list from API: {url}");
 
-        match fetch_server_list_from_host(&client, &direct_client, &url, proxy_timeout, &mut support)
-            .await
+        match fetch_server_list_from_host(
+            &client,
+            &direct_client,
+            &url,
+            proxy_timeout,
+            &mut support,
+        )
+        .await
         {
             Ok(ok) => {
                 crate::auth::http_client::note_api_host_worked(base);
