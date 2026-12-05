@@ -52,6 +52,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          SWIFTTUNNEL_UPDATE_MANIFEST_PUBLIC_KEY_B64: ${{ secrets.SWIFTTUNNEL_UPDATE_MANIFEST_PUBLIC_KEY_B64 }}
           SWIFT_SMOKE_ARCH: ${{ matrix.arch }}
           SWIFT_SMOKE_APP: ${{ matrix.app }}
         run: ./scripts/check-connect-backup-installer.ps1
