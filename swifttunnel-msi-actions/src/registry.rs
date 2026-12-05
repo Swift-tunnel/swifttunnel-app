@@ -104,6 +104,9 @@ mod tests {
     use super::*;
     use crate::{DESKTOP, LITE};
     use std::io::ErrorKind;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
     fn repair_missing_package(root: &Key, code: &str, family: ProductFamily) -> Result<bool> {
         // The registrations are fixtures under HKCU. Exercise the recovery
@@ -124,12 +127,13 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let unique = format!(
-                "{}-{}",
+                "{}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
-                    .as_nanos()
+                    .as_nanos(),
+                NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
             );
             let path = format!(r"Software\SwiftTunnelMsiActionTests\{unique}");
             Self {
