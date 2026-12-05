@@ -23,6 +23,9 @@ jobs:
     name: Build & Publish (Tauri)
     runs-on: windows-2022
     timeout-minutes: 180
+    env:
+      # Enable after the authenticated backup has passed the live origin check.
+      SWIFTTUNNEL_CONNECT_BACKUP: ${{ vars.SWIFTTUNNEL_CONNECT_BACKUP }}
     permissions:
       contents: write
       id-token: write
@@ -35,6 +38,16 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.event.inputs.tag != '' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
           clean: true
+
+      - name: Validate Connect backup setting
+        shell: pwsh
+        run: |
+          $setting = [string]$env:SWIFTTUNNEL_CONNECT_BACKUP
+          if ($setting -cnotin @('', '0', '1')) {
+            throw 'SWIFTTUNNEL_CONNECT_BACKUP must be unset, 0, or 1.'
+          }
+          $enabled = $setting -ceq '1'
+          Write-Host "::notice::Authenticated Connect backup enabled in this build: $enabled"
 
       - name: Ensure Git Bash
         shell: powershell
@@ -825,6 +838,21 @@ jobs:
               # Later updater steps must retain the standard, small MSI.
               Copy-Item -LiteralPath $saved -Destination $msi.FullName -Force
               Copy-Item -LiteralPath "$saved.sig" -Destination "$($msi.FullName).sig" -Force
+            }
+          }
+
+      - name: Verify Connect backup in Desktop and Lite binaries
+        shell: pwsh
+        run: |
+          $backupHost = 'connect-backup.realorbice.workers.dev'
+          $expected = $env:SWIFTTUNNEL_CONNECT_BACKUP -ceq '1'
+          foreach ($target in @('x86_64-pc-windows-msvc', 'aarch64-pc-windows-msvc')) {
+            foreach ($app in @('swifttunnel-desktop', 'swifttunnel-lite')) {
+              $binary = Join-Path $PWD "target/$target/release/$app.exe"
+              $image = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($binary))
+              if ($image.Contains($backupHost, [StringComparison]::Ordinal) -ne $expected) {
+                throw "Connect backup setting does not match $app ($target)."
+              }
             }
           }
 
