@@ -285,16 +285,28 @@ where
         .map_err(|error| crate::utils::describe_error_chain(&error))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelayControlRequest {
+    Ticket,
+    Release,
+}
+
 async fn send_connect_post<F>(
     clients: [&Result<Client, String>; 2],
     hosts: [&str; 2],
+    request: RelayControlRequest,
     build_request: &F,
 ) -> Result<reqwest::Response, AuthError>
 where
     F: Fn(&Client, &str) -> reqwest::RequestBuilder,
 {
     let mut failures = Vec::new();
-    for host in hosts {
+    let mut backup_allowed = true;
+    for (index, host) in hosts.into_iter().enumerate() {
+        let primary = index == 0;
+        if !primary && !backup_allowed {
+            break;
+        }
         for client in clients {
             let client = match client {
                 Ok(client) => client,
@@ -310,15 +322,26 @@ where
                     }
                     return Ok(response);
                 }
-                Err(error) if error.is_connect() => {
-                    failures.push(crate::utils::describe_error_chain(&error));
-                }
                 Err(error) => {
-                    // A response timeout or a dropped socket can follow a
-                    // successful POST. Do not resend it to another path.
-                    return Err(AuthError::NetworkError(crate::utils::describe_error_chain(
-                        &error,
-                    )));
+                    let detail = crate::utils::describe_error_chain(&error);
+                    if error.is_connect() {
+                        // A slow connect can recover on the primary. Both
+                        // primary paths must fail without a timeout before
+                        // we send a request to the backup hostname.
+                        backup_allowed &= !error.is_timeout();
+                        failures.push(detail);
+                    } else if primary
+                        && request == RelayControlRequest::Ticket
+                        && !error.is_builder()
+                    {
+                        // The proxy may have already sent the POST. Retry
+                        // only on the same API, with the same request_id
+                        // so the lease reservation stays idempotent.
+                        backup_allowed = false;
+                        failures.push(detail);
+                    } else {
+                        return Err(AuthError::NetworkError(detail));
+                    }
                 }
             }
         }
@@ -329,20 +352,30 @@ where
 impl AuthClient {
     async fn send_relay_control_request<F>(
         &self,
-        label: &str,
+        request: RelayControlRequest,
         build_request: F,
     ) -> Result<reqwest::Response, AuthError>
     where
         F: Fn(&Client, &str) -> reqwest::RequestBuilder,
     {
         let Some(backup) = connect_backup_api_host() else {
+            let label = match request {
+                RelayControlRequest::Ticket => "relay ticket",
+                RelayControlRequest::Release => "relay release",
+            };
             return self.send_with_network_fallback(label, build_request).await;
         };
         static SYSTEM: OnceLock<Result<Client, String>> = OnceLock::new();
         static DIRECT: OnceLock<Result<Client, String>> = OnceLock::new();
         let system = SYSTEM.get_or_init(|| build_connect_http_client(true));
         let direct = DIRECT.get_or_init(|| build_connect_http_client(false));
-        send_connect_post([system, direct], [API_HOSTS[0], backup], &build_request).await
+        send_connect_post(
+            [system, direct],
+            [API_HOSTS[0], backup],
+            request,
+            &build_request,
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -769,7 +802,7 @@ impl AuthClient {
         let path = "/api/vpn/relay-release";
 
         let response = self
-            .send_relay_control_request("relay release", |client, base| {
+            .send_relay_control_request(RelayControlRequest::Release, |client, base| {
                 let url = format!("{base}{path}");
                 self.add_relay_usage_header(self.add_common_headers(client.post(&url)))
                     .bearer_auth(access_token)
@@ -816,7 +849,7 @@ impl AuthClient {
         );
 
         let response = self
-            .send_relay_control_request("relay ticket", |client, base| {
+            .send_relay_control_request(RelayControlRequest::Ticket, |client, base| {
                 let url = format!("{base}{path}");
                 self.add_relay_usage_header(self.add_common_headers(client.post(&url)))
                     .timeout(RELAY_TICKET_ATTEMPT_TIMEOUT)
@@ -1400,7 +1433,9 @@ mod client_initialization_tests {
                 let mut request = [0; 2048];
                 assert!(stream.read(&mut request).await.unwrap() > 0);
                 stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
                     .await
                     .unwrap();
             })
@@ -1478,6 +1513,7 @@ mod connect_backup_tests {
         let result = send_connect_post(
             [&client, &client],
             [&primary_url, &backup_url],
+            RelayControlRequest::Ticket,
             &|client, host| client.post(host).bearer_auth("fixture-token"),
         )
         .await;
@@ -1500,6 +1536,7 @@ mod connect_backup_tests {
             let result = send_connect_post(
                 [&client, &client],
                 [&primary_url, "http://127.0.0.1:1"],
+                RelayControlRequest::Release,
                 &|client, host| {
                     attempts.fetch_add(1, Ordering::Relaxed);
                     client.post(host).bearer_auth("fixture-token").body("{}")
@@ -1513,6 +1550,85 @@ mod connect_backup_tests {
             assert_eq!(attempts.load(Ordering::Relaxed), 1);
             fixture.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn ticket_retries_an_ambiguous_primary_attempt_with_the_same_request_id() {
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_url = format!("http://{}", primary.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                for wire in [
+                    b"".as_slice(),
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+                ] {
+                    let (mut stream, _) = primary.accept().await.unwrap();
+                    let mut data = Vec::new();
+                    while !data.ends_with(br#"{"request_id":"same-ticket"}"#) {
+                        let mut chunk = [0; 512];
+                        let count = stream.read(&mut chunk).await.unwrap();
+                        assert!(count > 0);
+                        data.extend_from_slice(&chunk[..count]);
+                    }
+                    stream.write_all(wire).await.unwrap();
+                }
+            })
+            .await
+            .unwrap();
+        });
+        let client = build_connect_http_client(false);
+        let attempts = AtomicUsize::new(0);
+        let result = send_connect_post(
+            [&client, &client],
+            [&primary_url, "http://127.0.0.1:1"],
+            RelayControlRequest::Ticket,
+            &|client, host| {
+                assert_eq!(host, primary_url);
+                attempts.fetch_add(1, Ordering::Relaxed);
+                client
+                    .post(host)
+                    .json(&json!({"request_id": "same-ticket"}))
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap().status(), 200);
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_tls_on_the_primary_never_sends_a_ticket_to_backup() {
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_url = format!("https://{}", primary.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                for _ in 0..2 {
+                    let (mut stream, _) = primary.accept().await.unwrap();
+                    let mut hello = Vec::new();
+                    stream.read_to_end(&mut hello).await.unwrap();
+                    assert!(!hello.is_empty());
+                }
+            })
+            .await
+            .unwrap();
+        });
+        let client = Ok(http_client_builder(false)
+            .connect_timeout(Duration::from_millis(150))
+            .retry(reqwest::retry::never())
+            .build()
+            .unwrap());
+        let result = send_connect_post(
+            [&client, &client],
+            [&primary_url, "http://127.0.0.1:1"],
+            RelayControlRequest::Ticket,
+            &|client, host| {
+                assert_eq!(host, primary_url);
+                client.post(host).bearer_auth("fixture-token")
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(AuthError::NetworkError(_))));
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -1581,9 +1697,10 @@ mod connect_backup_tests {
             };
             let client = &client;
             async move {
-                let response = send_connect_post([client, client], hosts, &build)
-                    .await
-                    .unwrap();
+                let response =
+                    send_connect_post([client, client], hosts, RelayControlRequest::Ticket, &build)
+                        .await
+                        .unwrap();
                 assert_eq!(response.status().as_u16(), 200, "staging ticket rejected");
                 read_auth_json::<RelayTicketResponse>(response, "staging ticket")
                     .await
@@ -1634,12 +1751,17 @@ mod connect_backup_tests {
         assert!(result.is_some_and(|ack| ack.is_authenticated()));
         verify_pong(&relay).await;
         println!("Signed renewal accepted on the same UDP session and relay PONG returned.");
-        let released = send_connect_post([&client, &client], [&primary, &backup], &|http, host| {
-            http.post(format!("{host}/api/vpn/relay-release"))
-                .bearer_auth("fixture-stage-ok")
-                .header("X-SwiftTunnel-Version", "3.9.10")
-                .json(&json!({}))
-        })
+        let released = send_connect_post(
+            [&client, &client],
+            [&primary, &backup],
+            RelayControlRequest::Release,
+            &|http, host| {
+                http.post(format!("{host}/api/vpn/relay-release"))
+                    .bearer_auth("fixture-stage-ok")
+                    .header("X-SwiftTunnel-Version", "3.9.10")
+                    .json(&json!({}))
+            },
+        )
         .await
         .unwrap();
         assert_eq!(released.status().as_u16(), 200);

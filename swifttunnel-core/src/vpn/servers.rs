@@ -1068,15 +1068,24 @@ mod tests {
             "The token supplied to the function is invalid (os error -2146893048)",
             "schannel: SEC_E_INVALID_TOKEN (0x80090308)",
         ] {
-            assert_eq!(directory_transport_outcome(detail, false, true), "tls_invalid_token");
+            assert_eq!(
+                directory_transport_outcome(detail, false, true),
+                "tls_invalid_token"
+            );
         }
-        assert_eq!(directory_transport_outcome("DNS error", false, true), "dns_failed");
+        assert_eq!(
+            directory_transport_outcome("DNS error", false, true),
+            "dns_failed"
+        );
         assert_eq!(
             directory_transport_outcome("socket failure (os error 10013)", false, true),
             "socket_access_denied"
         );
         assert_eq!(directory_transport_outcome("", true, true), "timed_out");
-        assert_eq!(directory_transport_outcome("", false, true), "connect_failed");
+        assert_eq!(
+            directory_transport_outcome("", false, true),
+            "connect_failed"
+        );
     }
 
     async fn serve_one_list_request(
