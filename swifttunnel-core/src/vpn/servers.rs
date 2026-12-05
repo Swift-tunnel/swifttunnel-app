@@ -319,10 +319,9 @@ async fn fetch_server_list_with_budgets(
         .check(build_server_http_client(false))
         .map_err(|e| format!("Failed to create direct HTTP client: {}", e))?;
 
-    let hosts = crate::auth::http_client::api_hosts_in_order()
-        .into_iter()
-        .chain(crate::auth::http_client::connect_backup_api_host());
-    let data = fetch_server_list_from_hosts(&client, &direct_client, hosts, budgets, &mut support)
+    let mut hosts = crate::auth::http_client::api_hosts_in_order();
+    hosts.extend(crate::auth::http_client::connect_backup_api_host());
+    let data = fetch_server_list_from_hosts(&client, &direct_client, &hosts, budgets, &mut support)
         .await
         .map_err(|error| match error {
             ServerListRequestError::Rejected(detail) => {
@@ -351,15 +350,15 @@ async fn fetch_server_list_with_budgets(
     Ok(data)
 }
 
-async fn fetch_server_list_from_hosts<'a>(
+async fn fetch_server_list_from_hosts(
     client: &reqwest::Client,
     direct_client: &reqwest::Client,
-    hosts: impl IntoIterator<Item = &'a str>,
+    hosts: &[&str],
     budgets: [Duration; 2],
     support: &mut crate::support_log::Operation,
 ) -> Result<ServerListResponse, ServerListRequestError> {
     let mut failures = Vec::new();
-    for base in hosts {
+    for &base in hosts {
         let url = format!("{base}{SERVERS_API_PATH}");
         log::debug!("Fetching server list from API: {url}");
         match fetch_server_list_from_host(client, direct_client, &url, budgets, support).await {
@@ -1063,6 +1062,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relay_directory_requests_can_run_on_a_worker() {
+        fn assert_send(_: impl Send) {}
+
+        assert_send(load_server_list());
+        assert_send(fetch_server_list_for_connect());
+    }
+
+    #[test]
     fn directory_tls_failure_is_distinct_from_dns_and_windows_socket_denial() {
         for detail in [
             "The token supplied to the function is invalid (os error -2146893048)",
@@ -1197,7 +1204,7 @@ mod tests {
         let result = fetch_server_list_from_hosts(
             &client,
             &client,
-            [primary_url.as_str(), &format!("http://{backup}")],
+            &[primary_url.as_str(), &format!("http://{backup}")],
             [Duration::from_secs(1); 2],
             &mut support,
         )
@@ -1226,7 +1233,7 @@ mod tests {
             let result = fetch_server_list_from_hosts(
                 &client,
                 &client,
-                [&format!("http://{primary}")[..], &backup_url],
+                &[&format!("http://{primary}")[..], &backup_url],
                 [Duration::from_secs(1); 2],
                 &mut support,
             )
@@ -1263,7 +1270,7 @@ mod tests {
         let result = fetch_server_list_from_hosts(
             &system,
             &direct,
-            [
+            &[
                 primary_url.as_str(),
                 &format!("http://{}", backup.local_addr().unwrap()),
             ],
