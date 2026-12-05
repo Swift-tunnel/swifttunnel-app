@@ -1,12 +1,18 @@
 name: CI
 on:
   workflow_dispatch:
+    inputs:
+      verify_installers:
+        description: Install and remove the v3.9.11 draft on fresh Windows runners
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   connect-backup-live:
+    if: ${{ !inputs.verify_installers }}
     name: Live Connect backup canary
     runs-on: ubuntu-latest
     timeout-minutes: 6
@@ -19,3 +25,33 @@ jobs:
           SWIFTTUNNEL_TEST_EMAIL: ${{ secrets.SWIFTTUNNEL_TEST_EMAIL }}
           SWIFTTUNNEL_TEST_PASSWORD: ${{ secrets.SWIFTTUNNEL_TEST_PASSWORD }}
         run: node scripts/check-connect-backup-live.mjs
+
+  verify-installers:
+    if: ${{ inputs.verify_installers }}
+    name: Install and remove draft (${{ matrix.arch }}, ${{ matrix.app }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: read
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [Desktop, Lite]
+        include:
+          - arch: x64
+            runner: windows-2022
+          - arch: arm64
+            runner: windows-11-arm
+        arch: [x64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the attested draft installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SWIFT_SMOKE_ARCH: ${{ matrix.arch }}
+          SWIFT_SMOKE_APP: ${{ matrix.app }}
+        run: ./scripts/check-connect-backup-installer.ps1
