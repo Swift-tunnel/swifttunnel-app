@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       verify_installers:
-        description: Install and remove the v3.9.11 draft on fresh Windows runners
+        description: Install and remove the v3.9.12 draft on fresh Windows runners
         type: boolean
         default: false
 

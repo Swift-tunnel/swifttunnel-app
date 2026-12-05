@@ -1,8 +1,8 @@
 $ErrorActionPreference = 'Stop'
 $repo = 'Swift-tunnel/swifttunnel-app'
-$tag = 'v3.9.11'
-$version = '3.9.11'
-$commit = 'b5ee2ea2ceb3f5bc32d49a56a665db35a5b3d6c5'
+$tag = 'v3.9.12'
+$version = '3.9.12'
+$commit = 'ab3ce1d9d747489c2af47a39f95cb8a00a290e94'
 $arch = $env:SWIFT_SMOKE_ARCH
 $app = $env:SWIFT_SMOKE_APP
 if ($env:GITHUB_ACTIONS -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or
