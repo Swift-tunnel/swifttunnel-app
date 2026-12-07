@@ -27,12 +27,10 @@ pub mod network_booster;
 pub mod notification;
 pub mod nvidia_profile;
 pub mod optimizations;
-pub mod optional_components;
 pub mod performance_monitor;
 mod process_names;
 #[cfg(windows)]
 mod process_snapshot;
-pub mod ram_cleaner;
 #[cfg(windows)]
 mod registry_value;
 pub mod roblox_directory;

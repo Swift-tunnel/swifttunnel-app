@@ -54,6 +54,12 @@ struct AppliedProcessState {
     affinity: Option<TemporarySetting<usize>>,
     cpu_sets: Option<TemporarySetting<Vec<u32>>>,
     gpu_registry_key: Option<String>,
+    #[cfg(windows)]
+    original_priority_class: Option<u32>,
+    #[cfg(windows)]
+    pinned_thread_count: Option<u32>,
+    #[cfg(windows)]
+    last_thread_pin_at: Option<std::time::Instant>,
 }
 
 impl AppliedProcessState {
@@ -65,12 +71,178 @@ impl AppliedProcessState {
             affinity: None,
             cpu_sets: None,
             gpu_registry_key: None,
+            #[cfg(windows)]
+            original_priority_class: None,
+            #[cfg(windows)]
+            pinned_thread_count: None,
+            #[cfg(windows)]
+            last_thread_pin_at: None,
         }
     }
 
     fn has_any_applied_control(&self) -> bool {
-        self.affinity.is_some() || self.cpu_sets.is_some() || self.gpu_registry_key.is_some()
+        #[cfg(windows)]
+        let pinned = self.pinned_thread_count.is_some() || self.original_priority_class.is_some();
+        #[cfg(not(windows))]
+        let pinned = false;
+        self.affinity.is_some()
+            || self.cpu_sets.is_some()
+            || self.gpu_registry_key.is_some()
+            || pinned
     }
+}
+
+/// Physical core summary discovered via `GetLogicalProcessorInformationEx`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhysicalCore {
+    pub primary_cpu: usize,
+    pub full_mask: usize,
+    pub efficiency_class: u8,
+    pub l3_cache_bytes: u32,
+}
+
+/// Deterministic core allocation plan for Roblox `"Main"` thread pinning,
+/// physical-core-only worker execution (no SMT), and background app quarantine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RobloxCorePlan {
+    pub main_cpu: usize,
+    pub main_mask: usize,
+    pub worker_mask: usize,
+    pub quarantine_mask: usize,
+}
+
+const REPIN_THREAD_GROWTH_THRESHOLD: u32 = 6;
+const REPIN_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Background desktop apps quarantined onto non-game cores while Roblox runs.
+/// `dwm.exe` is intentionally excluded and never pinned.
+const QUARANTINE_APP_NAMES: &[&str] = &[
+    "chrome.exe",
+    "msedge.exe",
+    "msedgewebview2.exe",
+    "firefox.exe",
+    "discord.exe",
+    "spotify.exe",
+    "steam.exe",
+    "steamwebhelper.exe",
+    "onedrive.exe",
+];
+
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+struct QuarantinedProcessState {
+    created: u64,
+    affinity: TemporarySetting<usize>,
+}
+
+/// Plan isolated `"Main"` core, physical-only worker cores (no SMT), and
+/// background quarantine cores from the host CPU's physical topology.
+///
+/// - Prefers the largest-L3 CCD (AMD 3D V-Cache CCD0) and highest
+///   `efficiency_class` (Intel hybrid P-cores) for Roblox.
+/// - Places `"Main"` on a single isolated physical core (preferring non-CPU0
+///   when enough top-tier cores exist) with its SMT sibling completely idle.
+/// - Places workers across the remaining physical cores only (no SMT siblings),
+///   reserving 1-2 cores for GPU/NIC IRQs and OS/quarantined apps.
+pub fn plan_roblox_cores(cores: &[PhysicalCore]) -> Option<RobloxCorePlan> {
+    if cores.len() < 4 {
+        return None;
+    }
+
+    let max_l3 = cores.iter().map(|c| c.l3_cache_bytes).max().unwrap_or(0);
+    let max_eff = cores
+        .iter()
+        .filter(|c| c.l3_cache_bytes == max_l3)
+        .map(|c| c.efficiency_class)
+        .max()
+        .unwrap_or(0);
+
+    let mut top_tier: Vec<&PhysicalCore> = cores
+        .iter()
+        .filter(|c| c.l3_cache_bytes == max_l3 && c.efficiency_class == max_eff)
+        .collect();
+    top_tier.sort_by_key(|c| c.primary_cpu);
+
+    let mut other_tier: Vec<&PhysicalCore> = cores
+        .iter()
+        .filter(|c| !(c.l3_cache_bytes == max_l3 && c.efficiency_class == max_eff))
+        .collect();
+    other_tier.sort_by_key(|c| c.primary_cpu);
+
+    // If the top tier is too tiny (< 3 physical cores), fall back to all cores
+    // ordered by best tier first.
+    if top_tier.len() < 3 {
+        top_tier.extend(other_tier.drain(..));
+    }
+
+    // Reserve non-top-tier cores (E-cores or non-V-Cache CCD) for quarantine when
+    // present; otherwise peel off the last physical core(s) for OS/quarantine.
+    let quarantine_cores: Vec<&PhysicalCore> = if !other_tier.is_empty() {
+        other_tier.into_iter().take(4).collect()
+    } else {
+        let reserve = if top_tier.len() >= 8 { 2 } else { 1 };
+        let split_at = top_tier.len().saturating_sub(reserve);
+        top_tier.split_off(split_at)
+    };
+
+    if top_tier.len() < 2 || quarantine_cores.is_empty() {
+        return None;
+    }
+
+    // Prefer a non-CPU0 physical core for "Main" so timer/DPC interrupts on CPU0
+    // stay off the render thread, while still using CPU0 if no other choice exists.
+    let main_idx = if top_tier.len() >= 3 && top_tier[0].primary_cpu == 0 {
+        1
+    } else {
+        0
+    };
+    let main_core = top_tier.remove(main_idx);
+
+    let mut worker_mask = 0usize;
+    for core in &top_tier {
+        if core.primary_cpu < usize::BITS as usize {
+            worker_mask |= 1usize << core.primary_cpu;
+        }
+    }
+
+    // Keep CPU0 out of worker_mask too if we still have >= 4 physical worker cores.
+    if (worker_mask & 1) != 0 && worker_mask.count_ones() >= 5 {
+        worker_mask &= !1usize;
+    }
+
+    let mut quarantine_mask = 0usize;
+    for core in &quarantine_cores {
+        quarantine_mask |= core.full_mask;
+    }
+
+    let main_mask = 1usize.checked_shl(main_core.primary_cpu as u32)?;
+    if worker_mask == 0 || quarantine_mask == 0 {
+        return None;
+    }
+
+    Some(RobloxCorePlan {
+        main_cpu: main_core.primary_cpu,
+        main_mask,
+        worker_mask,
+        quarantine_mask,
+    })
+}
+
+pub(crate) fn should_repin_roblox_threads(
+    pinned_count: Option<u32>,
+    last_pin_elapsed: Option<std::time::Duration>,
+    current_thread_count: u32,
+) -> bool {
+    let Some(pinned) = pinned_count else {
+        return true;
+    };
+    let cooldown_passed = last_pin_elapsed.is_none_or(|elapsed| elapsed >= REPIN_COOLDOWN);
+    cooldown_passed && current_thread_count >= pinned.saturating_add(REPIN_THREAD_GROWTH_THRESHOLD)
+}
+
+pub(crate) fn is_quarantine_background_app(process_name: &str) -> bool {
+    let lower = process_name.to_ascii_lowercase();
+    lower != "dwm.exe" && QUARANTINE_APP_NAMES.contains(&lower.as_str())
 }
 
 #[derive(Debug, Clone)]
@@ -98,10 +270,18 @@ pub struct GameProcessPerformanceManager {
     failed_attempts: HashMap<u32, (String, std::time::Instant)>,
     #[cfg(windows)]
     gpu_journal: Option<crate::gpu_recovery::Journal>,
+    #[cfg(windows)]
+    core_plan: Option<RobloxCorePlan>,
+    #[cfg(windows)]
+    quarantined_apps: HashMap<u32, QuarantinedProcessState>,
 }
 
 impl GameProcessPerformanceManager {
     pub fn new(policy: GameProcessPerformancePolicy) -> Self {
+        #[cfg(windows)]
+        let core_plan = detect_windows_physical_cores()
+            .as_deref()
+            .and_then(plan_roblox_cores);
         Self {
             policy,
             active_processes: HashMap::new(),
@@ -109,6 +289,10 @@ impl GameProcessPerformanceManager {
             failed_attempts: HashMap::new(),
             #[cfg(windows)]
             gpu_journal: None,
+            #[cfg(windows)]
+            core_plan,
+            #[cfg(windows)]
+            quarantined_apps: HashMap::new(),
         }
     }
 
@@ -162,6 +346,9 @@ impl GameProcessPerformanceManager {
         for pid in stale_pids {
             self.revert_for_process(pid, "process_exit");
         }
+
+        #[cfg(windows)]
+        self.sync_roblox_thread_pinning_and_quarantine();
     }
 
     pub fn cleanup_all(&mut self, reason: &str) {
@@ -170,6 +357,8 @@ impl GameProcessPerformanceManager {
 
     fn cleanup_all_inner(&mut self, reason: &str) {
         self.failed_attempts.clear();
+        #[cfg(windows)]
+        self.restore_quarantined_apps(reason);
         let tracked: Vec<u32> = self.active_processes.keys().copied().collect();
         for pid in tracked {
             self.revert_for_process(pid, reason);
@@ -266,7 +455,13 @@ impl GameProcessPerformanceManager {
             if crate::process_names::process_name_matches_alias(&image, &state.process_name) {
                 state.created = Some(created);
                 if self.policy.prefer_performance_cores || self.policy.unbind_cpu0 {
-                    self.apply_cpu_policy_for_process(pid, handle, state);
+                    if is_roblox_player_process(&state.process_name)
+                        && let Some(plan) = self.core_plan.clone()
+                    {
+                        self.apply_roblox_main_thread_pinning(pid, handle, &plan, state);
+                    } else {
+                        self.apply_cpu_policy_for_process(pid, handle, state);
+                    }
                 }
                 if self.policy.high_performance_gpu_binding {
                     self.apply_gpu_binding(pid, &image, state);
@@ -295,6 +490,18 @@ impl GameProcessPerformanceManager {
             if let Some(handle) = open_process_for_tuning(pid) {
                 match crate::process_snapshot::creation_time(handle) {
                     Ok(created) if state.created == Some(created) => {
+                        if let Some(orig_prio) = state.original_priority_class.take() {
+                            unsafe {
+                                let _ = windows::Win32::System::Threading::SetPriorityClass(
+                                    handle,
+                                    windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(
+                                        orig_prio,
+                                    ),
+                                );
+                            }
+                        }
+                        state.pinned_thread_count = None;
+                        state.last_thread_pin_at = None;
                         if state.cpu_sets.is_some() {
                             let result = cpu_set_api()
                                 .ok_or_else(|| "CPU Sets API is unavailable".to_string())
@@ -370,6 +577,191 @@ impl GameProcessPerformanceManager {
             && self.decrement_gpu_binding_reference(&key, &state.process_name, pid, reason)
         {
             state.gpu_registry_key = None;
+        }
+    }
+
+    #[cfg(windows)]
+    fn apply_roblox_main_thread_pinning(
+        &self,
+        pid: u32,
+        process: windows::Win32::Foundation::HANDLE,
+        plan: &RobloxCorePlan,
+        state: &mut AppliedProcessState,
+    ) {
+        use windows::Win32::System::Threading::{
+            GetPriorityClass, HIGH_PRIORITY_CLASS, SetPriorityClass,
+        };
+
+        if state.original_priority_class.is_none() {
+            let prev = unsafe { GetPriorityClass(process) };
+            if prev != 0 && prev != HIGH_PRIORITY_CLASS.0 {
+                if unsafe { SetPriorityClass(process, HIGH_PRIORITY_CLASS) }.is_ok() {
+                    state.original_priority_class = Some(prev);
+                }
+            }
+        }
+
+        match pin_roblox_threads_for_pid(pid, plan) {
+            Ok((total_threads, found_main)) => {
+                state.pinned_thread_count = Some(total_threads);
+                state.last_thread_pin_at = Some(std::time::Instant::now());
+                log::info!(
+                    "Roblox thread pinning applied (PID {pid}): main_cpu={} (named_main={}), worker_mask=0x{:X}, threads={}",
+                    plan.main_cpu,
+                    found_main,
+                    plan.worker_mask,
+                    total_threads
+                );
+            }
+            Err(e) => {
+                log::warn!("Roblox thread pinning skipped for PID {pid}: {e}");
+            }
+        }
+    }
+
+    /// One-shot repin on place-hop thread growth (+6 threads, >= 15s cooldown)
+    /// and background app quarantine while Roblox is active. Uses process-level
+    /// `cntThreads` instead of tight `TH32CS_SNAPTHREAD` polling.
+    #[cfg(windows)]
+    fn sync_roblox_thread_pinning_and_quarantine(&mut self) {
+        let Some(plan) = self.core_plan.clone() else {
+            return;
+        };
+
+        let roblox_pids: Vec<u32> = self
+            .active_processes
+            .iter()
+            .filter(|(_, st)| is_roblox_player_process(&st.process_name))
+            .map(|(&pid, _)| pid)
+            .collect();
+
+        if roblox_pids.is_empty() {
+            if !self.quarantined_apps.is_empty() {
+                self.restore_quarantined_apps("roblox_exited");
+            }
+            return;
+        }
+
+        // Check thread counts from a single cheap process snapshot (no SNAPTHREAD).
+        let thread_counts = query_process_thread_counts(&roblox_pids);
+        for pid in roblox_pids {
+            let Some(&current_threads) = thread_counts.get(&pid) else {
+                continue;
+            };
+            let should_repin = self.active_processes.get(&pid).is_some_and(|st| {
+                should_repin_roblox_threads(
+                    st.pinned_thread_count,
+                    st.last_thread_pin_at.map(|t| t.elapsed()),
+                    current_threads,
+                )
+            });
+            if should_repin {
+                if let Ok((total, found_main)) = pin_roblox_threads_for_pid(pid, &plan) {
+                    if let Some(st) = self.active_processes.get_mut(&pid) {
+                        st.pinned_thread_count = Some(total);
+                        st.last_thread_pin_at = Some(std::time::Instant::now());
+                    }
+                    log::info!(
+                        "Roblox place-hop repin (PID {pid}): main_cpu={} (named_main={}), threads={}",
+                        plan.main_cpu,
+                        found_main,
+                        total
+                    );
+                }
+            }
+        }
+
+        // Quarantine background desktop apps onto non-Roblox cores while Roblox runs.
+        self.apply_background_app_quarantine(plan.quarantine_mask);
+    }
+
+    #[cfg(windows)]
+    fn apply_background_app_quarantine(&mut self, quarantine_mask: usize) {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{GetProcessAffinityMask, SetProcessAffinityMask};
+
+        let Ok(procs) = crate::process_snapshot::list_named(QUARANTINE_APP_NAMES) else {
+            return;
+        };
+        let mut live_pids = std::collections::HashSet::with_capacity(procs.len());
+        for proc_info in procs {
+            if !is_quarantine_background_app(&proc_info.name) {
+                continue;
+            }
+            live_pids.insert(proc_info.pid);
+            if self.quarantined_apps.contains_key(&proc_info.pid) {
+                continue;
+            }
+            let Some(handle) = open_process_for_tuning(proc_info.pid) else {
+                continue;
+            };
+            if let Ok(created) = crate::process_snapshot::creation_time(handle) {
+                let (mut proc_mask, mut sys_mask) = (0usize, 0usize);
+                if unsafe { GetProcessAffinityMask(handle, &mut proc_mask, &mut sys_mask) }.is_ok()
+                {
+                    let target_mask = quarantine_mask & sys_mask;
+                    if target_mask != 0
+                        && proc_mask != target_mask
+                        && unsafe { SetProcessAffinityMask(handle, target_mask) }.is_ok()
+                    {
+                        self.quarantined_apps.insert(
+                            proc_info.pid,
+                            QuarantinedProcessState {
+                                created,
+                                affinity: TemporarySetting {
+                                    original: proc_mask,
+                                    applied: target_mask,
+                                },
+                            },
+                        );
+                    }
+                }
+            }
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+        self.quarantined_apps
+            .retain(|pid, _| live_pids.contains(pid));
+    }
+
+    #[cfg(windows)]
+    fn restore_quarantined_apps(&mut self, reason: &str) {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{GetProcessAffinityMask, SetProcessAffinityMask};
+
+        let drained: Vec<(u32, QuarantinedProcessState)> = self.quarantined_apps.drain().collect();
+        let mut restored = 0usize;
+        for (pid, st) in drained {
+            let Some(handle) = open_process_for_tuning(pid) else {
+                continue;
+            };
+            if crate::process_snapshot::creation_time(handle)
+                .is_ok_and(|created| created == st.created)
+            {
+                let mut slot = Some(st.affinity.clone());
+                let res = restore_setting(
+                    &mut slot,
+                    || {
+                        let (mut cur, mut sys) = (0usize, 0usize);
+                        unsafe { GetProcessAffinityMask(handle, &mut cur, &mut sys) }
+                            .map_err(|e| e.to_string())?;
+                        Ok(cur)
+                    },
+                    |orig| {
+                        unsafe { SetProcessAffinityMask(handle, *orig) }.map_err(|e| e.to_string())
+                    },
+                );
+                if res.is_ok() {
+                    restored += 1;
+                }
+            }
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+        }
+        if restored > 0 {
+            log::info!("Restored affinity for {restored} quarantined background app(s) ({reason})");
         }
     }
 
@@ -1069,6 +1461,216 @@ fn set_process_default_cpu_sets(
     Ok(())
 }
 
+fn is_roblox_player_process(name: &str) -> bool {
+    name.eq_ignore_ascii_case("RobloxPlayerBeta.exe")
+}
+
+#[cfg(windows)]
+fn detect_windows_physical_cores() -> Option<Vec<PhysicalCore>> {
+    use windows::Win32::System::SystemInformation::{
+        GetLogicalProcessorInformationEx, RelationCache, RelationProcessorCore,
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    };
+
+    fn query_relation(
+        rel: windows::Win32::System::SystemInformation::LOGICAL_PROCESSOR_RELATIONSHIP,
+    ) -> Option<Vec<u8>> {
+        let mut len: u32 = 0;
+        let _ = unsafe { GetLogicalProcessorInformationEx(rel, None, &mut len) };
+        if len == 0 || len > 4 * 1024 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u8; len as usize];
+        unsafe {
+            GetLogicalProcessorInformationEx(
+                rel,
+                Some(
+                    buf.as_mut_ptr()
+                        .cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(),
+                ),
+                &mut len,
+            )
+            .ok()?;
+        }
+        buf.truncate(len as usize);
+        Some(buf)
+    }
+
+    // Collect L3 cache sizes per Group-0 logical processor mask.
+    let mut l3_regions: Vec<(usize, u32)> = Vec::new();
+    if let Some(cache_buf) = query_relation(RelationCache) {
+        let mut off = 0usize;
+        while off + std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>()
+            <= cache_buf.len()
+        {
+            let info = unsafe {
+                &*(cache_buf.as_ptr().add(off) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)
+            };
+            let size = info.Size as usize;
+            if size == 0 || off + size > cache_buf.len() {
+                break;
+            }
+            let cache = unsafe { &info.Anonymous.Cache };
+            let group_mask = unsafe { cache.Anonymous.GroupMask };
+            if cache.Level == 3 && group_mask.Group == 0 {
+                l3_regions.push((group_mask.Mask, cache.CacheSize));
+            }
+            off += size;
+        }
+    }
+
+    let core_buf = query_relation(RelationProcessorCore)?;
+    let mut cores = Vec::new();
+    let mut off = 0usize;
+    while off + std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>() <= core_buf.len() {
+        let info = unsafe {
+            &*(core_buf.as_ptr().add(off) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)
+        };
+        let size = info.Size as usize;
+        if size == 0 || off + size > core_buf.len() {
+            break;
+        }
+        let proc = unsafe { &info.Anonymous.Processor };
+        if proc.GroupCount >= 1 && proc.GroupMask[0].Group == 0 {
+            let mask = proc.GroupMask[0].Mask;
+            if mask != 0 {
+                let primary_cpu = mask.trailing_zeros() as usize;
+                let l3_cache_bytes = l3_regions
+                    .iter()
+                    .filter(|(c_mask, _)| (*c_mask & mask) != 0)
+                    .map(|(_, bytes)| *bytes)
+                    .max()
+                    .unwrap_or(0);
+                cores.push(PhysicalCore {
+                    primary_cpu,
+                    full_mask: mask,
+                    efficiency_class: proc.EfficiencyClass,
+                    l3_cache_bytes,
+                });
+            }
+        }
+        off += size;
+    }
+    cores.sort_by_key(|c| c.primary_cpu);
+    (!cores.is_empty()).then_some(cores)
+}
+
+#[cfg(windows)]
+fn query_process_thread_counts(pids: &[u32]) -> HashMap<u32, u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut counts = HashMap::new();
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return counts;
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+        loop {
+            if pids.contains(&entry.th32ProcessID) {
+                counts.insert(entry.th32ProcessID, entry.cntThreads);
+            }
+            if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    counts
+}
+
+#[cfg(windows)]
+fn pin_roblox_threads_for_pid(pid: u32, plan: &RobloxCorePlan) -> Result<(u32, bool), String> {
+    use windows::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows::Win32::System::Threading::{
+        GetThreadDescription, OpenThread, SetThreadAffinityMask, SetThreadIdealProcessor,
+        SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_QUERY_LIMITED_INFORMATION,
+        THREAD_SET_INFORMATION,
+    };
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }
+        .map_err(|e| format!("CreateToolhelp32Snapshot(SNAPTHREAD) failed: {e}"))?;
+
+    let mut entry = THREADENTRY32 {
+        dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+
+    let mut total_threads: u32 = 0;
+    let mut found_main = false;
+
+    if unsafe { Thread32First(snap, &mut entry) }.is_ok() {
+        loop {
+            if entry.th32OwnerProcessID == pid {
+                total_threads += 1;
+                if let Ok(h_thread) = unsafe {
+                    OpenThread(
+                        THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
+                        false,
+                        entry.th32ThreadID,
+                    )
+                } {
+                    let is_main = unsafe {
+                        match GetThreadDescription(h_thread) {
+                            Ok(desc) => {
+                                let matched = !desc.0.is_null()
+                                    && desc.to_string().is_ok_and(|name| name == "Main");
+                                if !desc.0.is_null() {
+                                    let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(
+                                        desc.0.cast(),
+                                    )));
+                                }
+                                matched
+                            }
+                            Err(_) => false,
+                        }
+                    };
+
+                    if is_main {
+                        found_main = true;
+                        unsafe {
+                            let _ = SetThreadAffinityMask(h_thread, plan.main_mask);
+                            let _ = SetThreadIdealProcessor(h_thread, plan.main_cpu as u32);
+                            let _ = SetThreadPriority(h_thread, THREAD_PRIORITY_HIGHEST);
+                        }
+                    } else {
+                        unsafe {
+                            let _ = SetThreadAffinityMask(h_thread, plan.worker_mask);
+                        }
+                    }
+
+                    unsafe {
+                        let _ = CloseHandle(h_thread);
+                    }
+                }
+            }
+            if unsafe { Thread32Next(snap, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+
+    if total_threads == 0 {
+        return Err("No threads found for Roblox process".into());
+    }
+    Ok((total_threads, found_main))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1412,5 +2014,110 @@ mod tests {
         assert!(policy.prefer_performance_cores);
         assert!(!policy.unbind_cpu0);
         assert!(policy.is_enabled());
+    }
+
+    #[test]
+    fn roblox_core_plan_prefers_vcache_ccd_and_isolates_main_smt_sibling() {
+        // Simulated AMD 7950X3D: 8 physical cores on 96 MiB V-Cache CCD0 (CPUs 0..15)
+        // + 8 physical cores on 32 MiB CCD1 (CPUs 16..31).
+        let mut cores = Vec::new();
+        for i in 0..8usize {
+            let p = i * 2;
+            cores.push(PhysicalCore {
+                primary_cpu: p,
+                full_mask: (1usize << p) | (1usize << (p + 1)),
+                efficiency_class: 0,
+                l3_cache_bytes: 96 * 1024 * 1024,
+            });
+        }
+        for i in 8..16usize {
+            let p = i * 2;
+            cores.push(PhysicalCore {
+                primary_cpu: p,
+                full_mask: (1usize << p) | (1usize << (p + 1)),
+                efficiency_class: 0,
+                l3_cache_bytes: 32 * 1024 * 1024,
+            });
+        }
+
+        let plan = plan_roblox_cores(&cores).expect("16-core X3D plan");
+        assert_eq!(plan.main_cpu, 2, "Main should sit on non-CPU0 V-Cache core");
+        assert_eq!(plan.main_mask, 1usize << 2);
+        // Main SMT sibling (CPU 3) must NOT appear in main_mask or worker_mask.
+        assert_eq!(plan.worker_mask & (1usize << 3), 0);
+        // Workers must be physical-only (even bits on CCD0) and never overlap Main or CCD1.
+        assert_eq!(plan.worker_mask & plan.main_mask, 0);
+        assert_eq!(
+            plan.worker_mask & 0xAAAA_AAAA,
+            0,
+            "no SMT siblings for workers"
+        );
+        assert_eq!(
+            plan.worker_mask & !0xFFFFusize,
+            0,
+            "workers stay on V-Cache CCD0"
+        );
+        // Quarantine uses non-V-Cache CCD1 cores.
+        assert_ne!(plan.quarantine_mask & !0xFFFFusize, 0);
+        assert_eq!(
+            plan.quarantine_mask & (plan.main_mask | plan.worker_mask),
+            0
+        );
+    }
+
+    #[test]
+    fn roblox_core_plan_prefers_intel_p_cores_and_quarantines_to_e_cores() {
+        let mut cores = Vec::new();
+        for i in 0..6usize {
+            let p = i * 2;
+            cores.push(PhysicalCore {
+                primary_cpu: p,
+                full_mask: (1usize << p) | (1usize << (p + 1)),
+                efficiency_class: 1,
+                l3_cache_bytes: 30 * 1024 * 1024,
+            });
+        }
+        for cpu in 12..20usize {
+            cores.push(PhysicalCore {
+                primary_cpu: cpu,
+                full_mask: 1usize << cpu,
+                efficiency_class: 0,
+                l3_cache_bytes: 30 * 1024 * 1024,
+            });
+        }
+
+        let plan = plan_roblox_cores(&cores).expect("Intel hybrid plan");
+        assert_eq!(plan.main_cpu, 2);
+        assert_eq!(plan.worker_mask & !0xFFFusize, 0, "workers stay on P-cores");
+        assert_eq!(
+            plan.quarantine_mask & 0xFFFusize,
+            0,
+            "quarantine uses E-cores"
+        );
+    }
+
+    #[test]
+    fn repin_threshold_and_quarantine_exclusions_behave_safely() {
+        assert!(should_repin_roblox_threads(None, None, 20));
+        assert!(!should_repin_roblox_threads(
+            Some(20),
+            Some(std::time::Duration::from_secs(5)),
+            30
+        ));
+        assert!(!should_repin_roblox_threads(
+            Some(20),
+            Some(std::time::Duration::from_secs(20)),
+            25
+        ));
+        assert!(should_repin_roblox_threads(
+            Some(20),
+            Some(std::time::Duration::from_secs(15)),
+            26
+        ));
+
+        assert!(is_quarantine_background_app("chrome.exe"));
+        assert!(is_quarantine_background_app("Discord.exe"));
+        assert!(!is_quarantine_background_app("dwm.exe"));
+        assert!(!is_quarantine_background_app("RobloxPlayerBeta.exe"));
     }
 }

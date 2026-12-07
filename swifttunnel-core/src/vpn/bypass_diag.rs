@@ -218,7 +218,7 @@ pub fn record_lazy<'a>(
 
     // Claim a line before writing so concurrent workers cannot overshoot.
     if LINES_WRITTEN
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |written| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |written| {
             if written < GLOBAL_LINE_BUDGET {
                 Some(written + 1)
             } else {

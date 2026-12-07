@@ -1591,24 +1591,35 @@ impl Engine {
                 shared.intentional_disconnect.store(true, Ordering::Relaxed);
                 shared.was_connected.store(false, Ordering::Relaxed);
                 // Repair/install may be past its disconnect phase while still
-                // changing the shared driver. Do not exit underneath it.
-                let _operation = shared.busy.enter_for_shutdown();
-                let _startup_settings = shared.startup_edits.enter_for_shutdown();
-                let result = shared.runtime.block_on(async {
-                    let mut vpn = shared.vpn.lock().await;
-                    let idle =
-                        matches!(*vpn.state_handle().borrow(), ConnectionState::Disconnected)
-                            && vpn.split_tunnel_handle().is_none();
-                    if !idle {
-                        vpn.disconnect().await.map_err(|error| error.to_string())?;
-                    }
-                    // Also covers a disconnect made just before quitting.
-                    swifttunnel_core::vpn::connection::finish_pending_session_reports(
-                        SESSION_REPORT_EXIT_WAIT,
-                    )
-                    .await;
+                // changing the shared driver. Wait up to the shutdown budget
+                // (refusing new work) without hanging exit forever if a native
+                // call stalls.
+                let operation = shared.busy.enter_for_shutdown();
+                let startup_settings = shared.startup_edits.enter_for_shutdown();
+                let result = if operation.is_none() || startup_settings.is_none() {
+                    log::warn!(
+                        "Shutdown timed out waiting for in-flight operation; skipping overlapping disconnect cleanup"
+                    );
                     Ok(())
-                });
+                } else {
+                    shared.runtime.block_on(async {
+                        let mut vpn = shared.vpn.lock().await;
+                        let idle =
+                            matches!(*vpn.state_handle().borrow(), ConnectionState::Disconnected)
+                                && vpn.split_tunnel_handle().is_none();
+                        if !idle {
+                            vpn.disconnect().await.map_err(|error| error.to_string())?;
+                        }
+                        // Also covers a disconnect made just before quitting.
+                        swifttunnel_core::vpn::connection::finish_pending_session_reports(
+                            SESSION_REPORT_EXIT_WAIT,
+                        )
+                        .await;
+                        Ok(())
+                    })
+                };
+                drop(startup_settings);
+                drop(operation);
                 // The detached settings worker must get its final snapshot before
                 // the GUI exits. A broken disk cannot hold shutdown indefinitely.
                 shared.flush_settings_before_exit();

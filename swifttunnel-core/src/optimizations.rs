@@ -80,8 +80,194 @@ struct Tweak {
     actions: &'static [Action],
 }
 
-/// The catalog. Ids MUST match the frontend optimization catalog 1:1.
+/// The vetted active catalog. Ids MUST match the GUI optimization catalog 1:1.
 const TWEAKS: &[Tweak] = &[
+    Tweak {
+        id: "windowed_games_optimizations_enable",
+        requires_admin: false,
+        requires_reboot: false,
+        // Windows 11 "Optimizations for windowed games" — lower-latency present
+        // path for borderless/windowed games. The same string holds the
+        // player's other Windows graphics settings (VRR for windowed games,
+        // Auto HDR), so only this entry is changed.
+        actions: &[Action::RegStringEntry {
+            hive: Hive::Hkcu,
+            path: r"Software\Microsoft\DirectX\UserGpuPreferences",
+            name: "DirectXUserGlobalSettings",
+            key: "SwapEffectUpgradeEnable",
+            value: "1",
+        }],
+    },
+    Tweak {
+        id: "game_bar_dvr_disable",
+        requires_admin: false,
+        requires_reboot: false,
+        actions: &[
+            Action::RegDword {
+                hive: Hive::Hkcu,
+                path: r"Software\Microsoft\Windows\CurrentVersion\GameDVR",
+                name: "AppCaptureEnabled",
+                value: 0,
+            },
+            Action::RegDword {
+                hive: Hive::Hkcu,
+                path: r"Software\Microsoft\Windows\CurrentVersion\GameDVR",
+                name: "AudioCaptureEnabled",
+                value: 0,
+            },
+            Action::RegDword {
+                hive: Hive::Hkcu,
+                path: r"Software\Microsoft\GameBar",
+                name: "ShowStartupPanel",
+                value: 0,
+            },
+            Action::RegDword {
+                hive: Hive::Hkcu,
+                path: r"System\GameConfigStore",
+                name: "GameDVR_Enabled",
+                value: 0,
+            },
+        ],
+    },
+    Tweak {
+        id: "game_mode_enable",
+        requires_admin: false,
+        requires_reboot: false,
+        actions: &[
+            Action::RegDword {
+                hive: Hive::Hkcu,
+                path: r"Software\Microsoft\GameBar",
+                name: "AutoGameModeEnabled",
+                value: 1,
+            },
+            Action::RegDword {
+                hive: Hive::Hkcu,
+                path: r"Software\Microsoft\GameBar",
+                name: "AllowAutoGameMode",
+                value: 1,
+            },
+        ],
+    },
+    Tweak {
+        id: "hags_enable",
+        requires_admin: true,
+        requires_reboot: true,
+        actions: &[Action::RegDword {
+            hive: Hive::Hklm,
+            path: r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
+            name: "HwSchMode",
+            value: 2,
+        }],
+    },
+    Tweak {
+        id: "foreground_boost_priority",
+        requires_admin: true,
+        requires_reboot: false,
+        // 0x26 = Short, Variable, High Foreground Boost (A/B beat 0x28/0x16/0x2A
+        // on 1% and 0.1% lows in Roblox D3D11).
+        actions: &[Action::RegDword {
+            hive: Hive::Hklm,
+            path: r"SYSTEM\CurrentControlSet\Control\PriorityControl",
+            name: "Win32PrioritySeparation",
+            value: 0x26,
+        }],
+    },
+    Tweak {
+        // GraphicsPerfSvc runs GraphicsPerfMonitorSession, ETW-tracing DxgKrnl,
+        // DXGI, Dwm-Core, and Win32k on every frame. Stopping it cuts frame/DPC jitter.
+        id: "graphics_perf_svc_disable",
+        requires_admin: true,
+        requires_reboot: false,
+        actions: &[Action::ServiceDisable {
+            name: "GraphicsPerfSvc",
+        }],
+    },
+    Tweak {
+        id: "sysmain_pause",
+        requires_admin: true,
+        requires_reboot: false,
+        actions: &[Action::ServiceDisable { name: "SysMain" }],
+    },
+    Tweak {
+        id: "diagtrack_disable",
+        requires_admin: true,
+        requires_reboot: false,
+        actions: &[Action::ServiceDisable { name: "DiagTrack" }],
+    },
+    Tweak {
+        id: "power_throttling_disable",
+        requires_admin: true,
+        requires_reboot: false,
+        actions: &[Action::RegDword {
+            hive: Hive::Hklm,
+            path: r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling",
+            name: "PowerThrottlingOff",
+            value: 1,
+        }],
+    },
+    Tweak {
+        id: "core_parking_disable",
+        requires_admin: true,
+        requires_reboot: false,
+        actions: &[Action::PowerAc {
+            subgroup: "SUB_PROCESSOR",
+            setting: "CPMINCORES",
+            value: 100,
+        }],
+    },
+    Tweak {
+        id: "background_apps_disable",
+        requires_admin: false,
+        requires_reboot: false,
+        actions: &[
+            Action::RegDword {
+                hive: Hive::Hkcu,
+                path: r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications",
+                name: "GlobalUserDisabled",
+                value: 1,
+            },
+            Action::RegDword {
+                hive: Hive::Hkcu,
+                path: r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications",
+                name: "BackgroundAppGlobalToggle",
+                value: 0,
+            },
+        ],
+    },
+    Tweak {
+        // Keep Windows 11 native per-process timer resolution instead of legacy
+        // global 0.5 ms forcing (which showed zero FPS gain while raising idle power).
+        id: "global_timer_resolution_default",
+        requires_admin: true,
+        requires_reboot: true,
+        actions: &[Action::RegDword {
+            hive: Hive::Hklm,
+            path: r"SYSTEM\CurrentControlSet\Control\Session Manager\kernel",
+            name: "GlobalTimerResolutionRequests",
+            value: 0,
+        }],
+    },
+    Tweak {
+        // Raises Winsock AFD fast-path datagram & copy thresholds to 64 KiB so
+        // game UDP bursts avoid slow-path kernel buffer allocation.
+        id: "afd_fast_datagram_buffers",
+        requires_admin: true,
+        requires_reboot: true,
+        actions: &[
+            Action::RegDword {
+                hive: Hive::Hklm,
+                path: r"SYSTEM\CurrentControlSet\Services\AFD\Parameters",
+                name: "FastSendDatagramThreshold",
+                value: 65536,
+            },
+            Action::RegDword {
+                hive: Hive::Hklm,
+                path: r"SYSTEM\CurrentControlSet\Services\AFD\Parameters",
+                name: "FastCopyReceiveThreshold",
+                value: 65536,
+            },
+        ],
+    },
     Tweak {
         id: "mouse_acceleration_disable",
         requires_admin: false,
@@ -108,6 +294,92 @@ const TWEAKS: &[Tweak] = &[
         ],
     },
     Tweak {
+        // Disable the accessibility shortcut popups that interrupt games:
+        // Sticky Keys (Shift x5), Toggle Keys (NumLock hold), Filter Keys
+        // (right Shift hold).
+        id: "sticky_keys_disable",
+        requires_admin: false,
+        requires_reboot: false,
+        actions: &[
+            Action::RegString {
+                hive: Hive::Hkcu,
+                path: r"Control Panel\Accessibility\StickyKeys",
+                name: "Flags",
+                value: "506",
+            },
+            Action::RegString {
+                hive: Hive::Hkcu,
+                path: r"Control Panel\Accessibility\ToggleKeys",
+                name: "Flags",
+                value: "58",
+            },
+            Action::RegString {
+                hive: Hive::Hkcu,
+                path: r"Control Panel\Accessibility\Keyboard Response",
+                name: "Flags",
+                value: "122",
+            },
+        ],
+    },
+    Tweak {
+        // Disable the Windows key via a keyboard Scancode Map so it can't yank
+        // you out of a fullscreen game. Machine-wide; applies after a reboot.
+        id: "windows_key_disable",
+        requires_admin: true,
+        requires_reboot: true,
+        actions: &[Action::RegBinary {
+            hive: Hive::Hklm,
+            path: r"SYSTEM\CurrentControlSet\Control\Keyboard Layout",
+            name: "Scancode Map",
+            value: &[
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x5B, 0xE0, 0x00, 0x00, 0x5C, 0xE0, 0x00, 0x00, 0x00, 0x00,
+            ],
+        }],
+    },
+    Tweak {
+        // Toast notifications system-wide for the current user. Real focus
+        // gain while gaming; popups (and their sounds/animations) stop until
+        // reverted.
+        id: "notifications_disable",
+        requires_admin: false,
+        requires_reboot: false,
+        actions: &[Action::RegDword {
+            hive: Hive::Hkcu,
+            path: r"Software\Microsoft\Windows\CurrentVersion\PushNotifications",
+            name: "ToastEnabled",
+            value: 0,
+        }],
+    },
+    Tweak {
+        id: "vbs_disable",
+        requires_admin: true,
+        requires_reboot: true,
+        // VBS + HVCI (Memory Integrity) run the OS under a hypervisor and cost
+        // real FPS in games. Revert restores the prior state (or removes the
+        // values when they did not exist, returning to the platform default).
+        actions: &[
+            Action::RegDword {
+                hive: Hive::Hklm,
+                path: r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
+                name: "Enabled",
+                value: 0,
+            },
+            Action::RegDword {
+                hive: Hive::Hklm,
+                path: r"SYSTEM\CurrentControlSet\Control\DeviceGuard",
+                name: "EnableVirtualizationBasedSecurity",
+                value: 0,
+            },
+        ],
+    },
+];
+
+/// Retired snake-oil, UI-ricing, obsolete, or risky tweaks kept ONLY so
+/// `revert()` and uninstall cleanup can cleanly restore snapshots saved by
+/// earlier versions. `apply()` refuses every ID in this table.
+const RETIRED_TWEAKS: &[Tweak] = &[
+    Tweak {
         id: "visual_effects_performance",
         requires_admin: false,
         requires_reboot: false,
@@ -128,44 +400,6 @@ const TWEAKS: &[Tweak] = &[
             name: "EnableTransparency",
             value: 0,
         }],
-    },
-    Tweak {
-        id: "background_apps_disable",
-        requires_admin: false,
-        requires_reboot: false,
-        actions: &[
-            Action::RegDword {
-                hive: Hive::Hkcu,
-                path: r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications",
-                name: "GlobalUserDisabled",
-                value: 1,
-            },
-            Action::RegDword {
-                hive: Hive::Hkcu,
-                path: r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications",
-                name: "BackgroundAppGlobalToggle",
-                value: 0,
-            },
-        ],
-    },
-    Tweak {
-        id: "game_mode_enable",
-        requires_admin: false,
-        requires_reboot: false,
-        actions: &[
-            Action::RegDword {
-                hive: Hive::Hkcu,
-                path: r"Software\Microsoft\GameBar",
-                name: "AutoGameModeEnabled",
-                value: 1,
-            },
-            Action::RegDword {
-                hive: Hive::Hkcu,
-                path: r"Software\Microsoft\GameBar",
-                name: "AllowAutoGameMode",
-                value: 1,
-            },
-        ],
     },
     Tweak {
         id: "widgets_disable",
@@ -206,52 +440,6 @@ const TWEAKS: &[Tweak] = &[
             path: r"Software\Policies\Microsoft\Windows\Explorer",
             name: "DisableNotificationCenter",
             value: 1,
-        }],
-    },
-    Tweak {
-        id: "live_tiles_disable",
-        requires_admin: false,
-        requires_reboot: false,
-        actions: &[Action::RegDword {
-            hive: Hive::Hkcu,
-            path: r"Software\Policies\Microsoft\Windows\CurrentVersion\PushNotifications",
-            name: "NoTileApplicationNotification",
-            value: 1,
-        }],
-    },
-    Tweak {
-        id: "fax_service_disable",
-        requires_admin: true,
-        requires_reboot: false,
-        actions: &[Action::ServiceDisable { name: "Fax" }],
-    },
-    Tweak {
-        id: "foreground_boost_priority",
-        requires_admin: true,
-        requires_reboot: false,
-        // 0x26 = short, variable quantums with a 3x foreground boost — favors the
-        // game you're focused on. Default is 2.
-        actions: &[Action::RegDword {
-            hive: Hive::Hklm,
-            path: r"SYSTEM\CurrentControlSet\Control\PriorityControl",
-            name: "Win32PrioritySeparation",
-            value: 38,
-        }],
-    },
-    Tweak {
-        id: "windowed_games_optimizations_enable",
-        requires_admin: false,
-        requires_reboot: false,
-        // Windows 11 "Optimizations for windowed games" — lower-latency present
-        // path for borderless/windowed games. The same string holds the
-        // player's other Windows graphics settings (VRR for windowed games,
-        // Auto HDR), so only this entry is changed.
-        actions: &[Action::RegStringEntry {
-            hive: Hive::Hkcu,
-            path: r"Software\Microsoft\DirectX\UserGpuPreferences",
-            name: "DirectXUserGlobalSettings",
-            key: "SwapEffectUpgradeEnable",
-            value: "1",
         }],
     },
     Tweak {
@@ -317,28 +505,6 @@ const TWEAKS: &[Tweak] = &[
         actions: &[Action::ServiceDisable { name: "WerSvc" }],
     },
     Tweak {
-        id: "vbs_disable",
-        requires_admin: true,
-        requires_reboot: true,
-        // VBS + HVCI (Memory Integrity) run the OS under a hypervisor and cost
-        // real FPS in games. Revert restores the prior state (or removes the
-        // values when they did not exist, returning to the platform default).
-        actions: &[
-            Action::RegDword {
-                hive: Hive::Hklm,
-                path: r"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity",
-                name: "Enabled",
-                value: 0,
-            },
-            Action::RegDword {
-                hive: Hive::Hklm,
-                path: r"SYSTEM\CurrentControlSet\Control\DeviceGuard",
-                name: "EnableVirtualizationBasedSecurity",
-                value: 0,
-            },
-        ],
-    },
-    Tweak {
         id: "onedrive_disable",
         requires_admin: true,
         requires_reboot: false,
@@ -383,8 +549,6 @@ const TWEAKS: &[Tweak] = &[
         id: "cpu_mitigations_disable",
         requires_admin: true,
         requires_reboot: true,
-        // Disables Spectre/Meltdown & related CPU mitigations (real CPU cost).
-        // Big security trade-off; revert restores prior state / removes values.
         actions: &[
             Action::RegDword {
                 hive: Hive::Hklm,
@@ -431,78 +595,6 @@ const TWEAKS: &[Tweak] = &[
         ],
     },
     Tweak {
-        id: "game_bar_dvr_disable",
-        requires_admin: false,
-        requires_reboot: false,
-        actions: &[
-            Action::RegDword {
-                hive: Hive::Hkcu,
-                path: r"Software\Microsoft\Windows\CurrentVersion\GameDVR",
-                name: "AppCaptureEnabled",
-                value: 0,
-            },
-            Action::RegDword {
-                hive: Hive::Hkcu,
-                path: r"Software\Microsoft\Windows\CurrentVersion\GameDVR",
-                name: "AudioCaptureEnabled",
-                value: 0,
-            },
-            Action::RegDword {
-                hive: Hive::Hkcu,
-                path: r"Software\Microsoft\GameBar",
-                name: "ShowStartupPanel",
-                value: 0,
-            },
-            Action::RegDword {
-                hive: Hive::Hkcu,
-                path: r"System\GameConfigStore",
-                name: "GameDVR_Enabled",
-                value: 0,
-            },
-        ],
-    },
-    Tweak {
-        id: "power_throttling_disable",
-        requires_admin: true,
-        requires_reboot: false,
-        actions: &[Action::RegDword {
-            hive: Hive::Hklm,
-            path: r"SYSTEM\CurrentControlSet\Control\Power\PowerThrottling",
-            name: "PowerThrottlingOff",
-            value: 1,
-        }],
-    },
-    Tweak {
-        id: "core_parking_disable",
-        requires_admin: true,
-        requires_reboot: false,
-        actions: &[Action::PowerAc {
-            subgroup: "SUB_PROCESSOR",
-            setting: "CPMINCORES",
-            value: 100,
-        }],
-    },
-    Tweak {
-        id: "sysmain_pause",
-        requires_admin: true,
-        requires_reboot: false,
-        actions: &[Action::ServiceDisable { name: "SysMain" }],
-    },
-    Tweak {
-        id: "hags_enable",
-        requires_admin: true,
-        requires_reboot: true,
-        actions: &[Action::RegDword {
-            hive: Hive::Hklm,
-            path: r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",
-            name: "HwSchMode",
-            value: 2,
-        }],
-    },
-    Tweak {
-        // The CEIP scheduled tasks are protected and refuse `schtasks /Change`
-        // even when elevated ("Access is denied"). Use the admin-writable
-        // telemetry policy instead, which actually reduces data collection.
         id: "telemetry_tasks_disable",
         requires_admin: true,
         requires_reboot: false,
@@ -514,17 +606,6 @@ const TWEAKS: &[Tweak] = &[
         }],
     },
     Tweak {
-        // Connected User Experiences and Telemetry service. Stopping it cuts
-        // background telemetry CPU/network. Reversible: revert restores the
-        // prior start type.
-        id: "diagtrack_disable",
-        requires_admin: true,
-        requires_reboot: false,
-        actions: &[Action::ServiceDisable { name: "DiagTrack" }],
-    },
-    Tweak {
-        // Submenu open delay. Default is 400ms; 0 makes menus feel instant.
-        // Per-user, no admin. Reversible: revert restores the prior string.
         id: "menu_show_delay_fast",
         requires_admin: false,
         requires_reboot: false,
@@ -536,9 +617,6 @@ const TWEAKS: &[Tweak] = &[
         }],
     },
     Tweak {
-        // Xbox background services. Frees the four Xbox/Game-Bar services for
-        // users who don't use Game Pass or the Xbox app. Reversible: revert
-        // restores each service's prior start type.
         id: "xbox_services_disable",
         requires_admin: true,
         requires_reboot: false,
@@ -556,9 +634,6 @@ const TWEAKS: &[Tweak] = &[
         ],
     },
     Tweak {
-        // Stop Explorer appending "- Shortcut" to new shortcuts. The `link`
-        // value is REG_BINARY; 00 00 00 00 disables the suffix. Takes effect
-        // after the next sign-in (Explorer reads it at session start).
         id: "shortcut_suffix_disable",
         requires_admin: false,
         requires_reboot: true,
@@ -570,8 +645,6 @@ const TWEAKS: &[Tweak] = &[
         }],
     },
     Tweak {
-        // File Explorer compact mode (Windows 11): tighter row spacing, more
-        // items on screen. Per-user, instant for new windows.
         id: "explorer_compact_mode",
         requires_admin: false,
         requires_reboot: false,
@@ -583,39 +656,6 @@ const TWEAKS: &[Tweak] = &[
         }],
     },
     Tweak {
-        // Disable the accessibility shortcut popups that interrupt games:
-        // Sticky Keys (Shift x5), Toggle Keys (NumLock hold), Filter Keys
-        // (right Shift hold). Flags are the documented "off + no hotkey +
-        // no popup" values; revert restores the previous flags.
-        id: "sticky_keys_disable",
-        requires_admin: false,
-        requires_reboot: false,
-        actions: &[
-            Action::RegString {
-                hive: Hive::Hkcu,
-                path: r"Control Panel\Accessibility\StickyKeys",
-                name: "Flags",
-                value: "506",
-            },
-            Action::RegString {
-                hive: Hive::Hkcu,
-                path: r"Control Panel\Accessibility\ToggleKeys",
-                name: "Flags",
-                value: "58",
-            },
-            Action::RegString {
-                hive: Hive::Hkcu,
-                path: r"Control Panel\Accessibility\Keyboard Response",
-                name: "Flags",
-                value: "122",
-            },
-        ],
-    },
-    Tweak {
-        // Windows 11 classic (full) right-click menu. The empty InprocServer32
-        // default for this CLSID makes Explorer fall back to the Windows 10
-        // menu. Applies after sign-out/restart; revert deletes the key we
-        // created.
         id: "classic_context_menu_enable",
         requires_admin: false,
         requires_reboot: true,
@@ -627,9 +667,6 @@ const TWEAKS: &[Tweak] = &[
         }],
     },
     Tweak {
-        // Optional preference: disables automatic disk cleanup. This also
-        // removes Windows' automatic response to low free space, so the UI
-        // keeps it outside bulk performance recommendations.
         id: "storage_sense_disable",
         requires_admin: false,
         requires_reboot: false,
@@ -641,22 +678,6 @@ const TWEAKS: &[Tweak] = &[
         }],
     },
     Tweak {
-        // Toast notifications system-wide for the current user. Real focus
-        // gain while gaming; popups (and their sounds/animations) stop until
-        // reverted.
-        id: "notifications_disable",
-        requires_admin: false,
-        requires_reboot: false,
-        actions: &[Action::RegDword {
-            hive: Hive::Hkcu,
-            path: r"Software\Microsoft\Windows\CurrentVersion\PushNotifications",
-            name: "ToastEnabled",
-            value: 0,
-        }],
-    },
-    Tweak {
-        // Skip the lock screen entirely - boot/wake lands on the sign-in
-        // prompt. Machine-wide policy, hence admin.
         id: "lock_screen_disable",
         requires_admin: true,
         requires_reboot: false,
@@ -668,8 +689,6 @@ const TWEAKS: &[Tweak] = &[
         }],
     },
     Tweak {
-        // Remove the acrylic blur on the sign-in background - measurably
-        // lighter composition on weak GPUs at logon. Machine-wide policy.
         id: "lock_screen_blur_disable",
         requires_admin: true,
         requires_reboot: false,
@@ -680,36 +699,6 @@ const TWEAKS: &[Tweak] = &[
             value: 1,
         }],
     },
-    // ── Game Booster specials ────────────────────────────────────────────────
-    Tweak {
-        // Turn off Cortana via Windows Search policy — no background assistant.
-        id: "cortana_disable",
-        requires_admin: true,
-        requires_reboot: false,
-        actions: &[Action::RegDword {
-            hive: Hive::Hklm,
-            path: r"SOFTWARE\Policies\Microsoft\Windows\Windows Search",
-            name: "AllowCortana",
-            value: 0,
-        }],
-    },
-    Tweak {
-        // Disable the Windows key via a keyboard Scancode Map so it can't yank
-        // you out of a fullscreen game. Machine-wide; applies after a reboot.
-        id: "windows_key_disable",
-        requires_admin: true,
-        requires_reboot: true,
-        actions: &[Action::RegBinary {
-            hive: Hive::Hklm,
-            path: r"SYSTEM\CurrentControlSet\Control\Keyboard Layout",
-            name: "Scancode Map",
-            value: &[
-                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
-                0x5B, 0xE0, 0x00, 0x00, 0x5C, 0xE0, 0x00, 0x00, 0x00, 0x00,
-            ],
-        }],
-    },
-    // ── Speed Up ─────────────────────────────────────────────────────────────
     Tweak {
         id: "su_app_timeouts",
         requires_admin: false,
@@ -736,17 +725,6 @@ const TWEAKS: &[Tweak] = &[
         ],
     },
     Tweak {
-        id: "su_auto_end_tasks",
-        requires_admin: false,
-        requires_reboot: false,
-        actions: &[Action::RegString {
-            hive: Hive::Hkcu,
-            path: r"Control Panel\Desktop",
-            name: "AutoEndTasks",
-            value: "1",
-        }],
-    },
-    Tweak {
         id: "su_foreground_lock",
         requires_admin: false,
         requires_reboot: false,
@@ -769,47 +747,6 @@ const TWEAKS: &[Tweak] = &[
         }],
     },
     Tweak {
-        id: "su_ntfs_bookkeeping",
-        requires_admin: true,
-        requires_reboot: false,
-        actions: &[
-            Action::RegDword {
-                hive: Hive::Hklm,
-                path: r"SYSTEM\CurrentControlSet\Control\FileSystem",
-                name: "NtfsDisableLastAccessUpdate",
-                value: 1,
-            },
-            Action::RegDword {
-                hive: Hive::Hklm,
-                path: r"SYSTEM\CurrentControlSet\Control\FileSystem",
-                name: "NtfsDisable8dot3NameCreation",
-                value: 1,
-            },
-        ],
-    },
-    Tweak {
-        id: "su_ntfs_memory",
-        requires_admin: true,
-        requires_reboot: true,
-        actions: &[Action::RegDword {
-            hive: Hive::Hklm,
-            path: r"SYSTEM\CurrentControlSet\Control\FileSystem",
-            name: "NtfsMemoryUsage",
-            value: 2,
-        }],
-    },
-    Tweak {
-        id: "su_disable_paging_exec",
-        requires_admin: true,
-        requires_reboot: true,
-        actions: &[Action::RegDword {
-            hive: Hive::Hklm,
-            path: r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
-            name: "DisablePagingExecutive",
-            value: 1,
-        }],
-    },
-    Tweak {
         id: "su_wait_kill_service",
         requires_admin: true,
         requires_reboot: false,
@@ -818,14 +755,6 @@ const TWEAKS: &[Tweak] = &[
             path: r"SYSTEM\CurrentControlSet\Control",
             name: "WaitToKillServiceTimeout",
             value: "2000",
-        }],
-    },
-    Tweak {
-        id: "su_disable_auto_defrag",
-        requires_admin: true,
-        requires_reboot: false,
-        actions: &[Action::TaskDisable {
-            path: r"\Microsoft\Windows\Defrag\ScheduledDefrag",
         }],
     },
     Tweak {
@@ -881,6 +810,136 @@ const TWEAKS: &[Tweak] = &[
             path: r"Software\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers",
             name: "DisableAutoplay",
             value: 1,
+        }],
+    },
+    Tweak {
+        id: "su_edge_personalization",
+        requires_admin: true,
+        requires_reboot: false,
+        actions: &[Action::RegDword {
+            hive: Hive::Hklm,
+            path: r"SOFTWARE\Policies\Microsoft\Edge",
+            name: "PersonalizationReportingEnabled",
+            value: 0,
+        }],
+    },
+    Tweak {
+        id: "su_svc_remote_registry",
+        requires_admin: true,
+        requires_reboot: false,
+        actions: &[Action::ServiceDisable {
+            name: "RemoteRegistry",
+        }],
+    },
+    Tweak {
+        id: "su_svc_peer_networking",
+        requires_admin: true,
+        requires_reboot: false,
+        actions: &[
+            Action::ServiceDisable { name: "PNRPsvc" },
+            Action::ServiceDisable { name: "p2psvc" },
+            Action::ServiceDisable { name: "p2pimsvc" },
+        ],
+    },
+    Tweak {
+        id: "su_svc_webclient",
+        requires_admin: true,
+        requires_reboot: false,
+        actions: &[Action::ServiceDisable { name: "WebClient" }],
+    },
+    Tweak {
+        id: "su_svc_winrm",
+        requires_admin: true,
+        requires_reboot: false,
+        actions: &[Action::ServiceDisable { name: "WinRM" }],
+    },
+    Tweak {
+        id: "live_tiles_disable",
+        requires_admin: false,
+        requires_reboot: false,
+        actions: &[Action::RegDword {
+            hive: Hive::Hkcu,
+            path: r"Software\Policies\Microsoft\Windows\CurrentVersion\PushNotifications",
+            name: "NoTileApplicationNotification",
+            value: 1,
+        }],
+    },
+    Tweak {
+        id: "fax_service_disable",
+        requires_admin: true,
+        requires_reboot: false,
+        actions: &[Action::ServiceDisable { name: "Fax" }],
+    },
+    Tweak {
+        id: "cortana_disable",
+        requires_admin: true,
+        requires_reboot: false,
+        actions: &[Action::RegDword {
+            hive: Hive::Hklm,
+            path: r"SOFTWARE\Policies\Microsoft\Windows\Windows Search",
+            name: "AllowCortana",
+            value: 0,
+        }],
+    },
+    Tweak {
+        id: "su_auto_end_tasks",
+        requires_admin: false,
+        requires_reboot: false,
+        actions: &[Action::RegString {
+            hive: Hive::Hkcu,
+            path: r"Control Panel\Desktop",
+            name: "AutoEndTasks",
+            value: "1",
+        }],
+    },
+    Tweak {
+        id: "su_ntfs_bookkeeping",
+        requires_admin: true,
+        requires_reboot: false,
+        actions: &[
+            Action::RegDword {
+                hive: Hive::Hklm,
+                path: r"SYSTEM\CurrentControlSet\Control\FileSystem",
+                name: "NtfsDisableLastAccessUpdate",
+                value: 1,
+            },
+            Action::RegDword {
+                hive: Hive::Hklm,
+                path: r"SYSTEM\CurrentControlSet\Control\FileSystem",
+                name: "NtfsDisable8dot3NameCreation",
+                value: 1,
+            },
+        ],
+    },
+    Tweak {
+        id: "su_ntfs_memory",
+        requires_admin: true,
+        requires_reboot: true,
+        actions: &[Action::RegDword {
+            hive: Hive::Hklm,
+            path: r"SYSTEM\CurrentControlSet\Control\FileSystem",
+            name: "NtfsMemoryUsage",
+            value: 2,
+        }],
+    },
+    Tweak {
+        id: "su_disable_paging_exec",
+        requires_admin: true,
+        requires_reboot: true,
+        actions: &[Action::RegDword {
+            hive: Hive::Hklm,
+            path: r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management",
+            name: "DisablePagingExecutive",
+            value: 1,
+        }],
+    },
+    Tweak {
+        // Retired: disabling ScheduledDefrag silently breaks periodic SSD TRIM.
+        id: "su_disable_auto_defrag",
+        requires_admin: true,
+        requires_reboot: false,
+        actions: &[Action::TaskDisable {
+            path: r"\Microsoft\Windows\Defrag\ScheduledDefrag",
         }],
     },
     Tweak {
@@ -966,51 +1025,34 @@ const TWEAKS: &[Tweak] = &[
             value: 0,
         }],
     },
-    Tweak {
-        id: "su_edge_personalization",
-        requires_admin: true,
-        requires_reboot: false,
-        actions: &[Action::RegDword {
-            hive: Hive::Hklm,
-            path: r"SOFTWARE\Policies\Microsoft\Edge",
-            name: "PersonalizationReportingEnabled",
-            value: 0,
-        }],
-    },
-    Tweak {
-        id: "su_svc_remote_registry",
-        requires_admin: true,
-        requires_reboot: false,
-        actions: &[Action::ServiceDisable {
-            name: "RemoteRegistry",
-        }],
-    },
-    Tweak {
-        id: "su_svc_peer_networking",
-        requires_admin: true,
-        requires_reboot: false,
-        actions: &[
-            Action::ServiceDisable { name: "PNRPsvc" },
-            Action::ServiceDisable { name: "p2psvc" },
-            Action::ServiceDisable { name: "p2pimsvc" },
-        ],
-    },
-    Tweak {
-        id: "su_svc_webclient",
-        requires_admin: true,
-        requires_reboot: false,
-        actions: &[Action::ServiceDisable { name: "WebClient" }],
-    },
-    Tweak {
-        id: "su_svc_winrm",
-        requires_admin: true,
-        requires_reboot: false,
-        actions: &[Action::ServiceDisable { name: "WinRM" }],
-    },
 ];
 
 fn find_tweak(id: &str) -> Option<&'static Tweak> {
     TWEAKS.iter().find(|t| t.id == id)
+}
+
+fn find_tweak_for_revert(id: &str) -> Option<&'static Tweak> {
+    find_tweak(id).or_else(|| RETIRED_TWEAKS.iter().find(|t| t.id == id))
+}
+
+/// Public summary of a supported optimization tweak for UI rendering.
+#[derive(Clone, Copy, Debug)]
+pub struct TweakSpec {
+    pub id: &'static str,
+    pub requires_admin: bool,
+    pub requires_reboot: bool,
+}
+
+/// Return all currently supported (non-retired) optimization tweaks.
+pub fn supported_tweaks() -> Vec<TweakSpec> {
+    TWEAKS
+        .iter()
+        .map(|t| TweakSpec {
+            id: t.id,
+            requires_admin: t.requires_admin,
+            requires_reboot: t.requires_reboot,
+        })
+        .collect()
 }
 
 // ── Snapshot model ──────────────────────────────────────────────────────────
@@ -1117,7 +1159,6 @@ fn save_all(map: &Snapshots) -> Result<(), String> {
 }
 
 fn write_snapshots(path: &Path, map: &Snapshots) -> std::io::Result<()> {
-    use std::io::Write;
     let json = serde_json::to_vec_pretty(map).map_err(std::io::Error::other)?;
     if json.len() > MAX_SNAPSHOT_BYTES {
         return Err(std::io::Error::other(
@@ -1128,42 +1169,7 @@ fn write_snapshots(path: &Path, map: &Snapshots) -> std::io::Result<()> {
         .parent()
         .ok_or_else(|| std::io::Error::other("No snapshot directory"))?;
     std::fs::create_dir_all(parent)?;
-    let staged = parent.join(format!(".optimization-{:032x}.tmp", rand::random::<u128>()));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&staged)?;
-    let result = (|| {
-        file.write_all(&json)?;
-        file.sync_all()?;
-        drop(file);
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            use windows::Win32::Storage::FileSystem::{
-                MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-            };
-            let from: Vec<u16> = staged.as_os_str().encode_wide().chain(Some(0)).collect();
-            let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            unsafe {
-                MoveFileExW(
-                    windows::core::PCWSTR(from.as_ptr()),
-                    windows::core::PCWSTR(to.as_ptr()),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            }
-            .map_err(std::io::Error::from)?;
-        }
-        #[cfg(not(windows))]
-        {
-            std::fs::rename(&staged, path)?;
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&staged);
-    }
-    result
+    crate::atomic_file::replace(path, &json)
 }
 
 // ── Public API ──────────────────────────────────────────────────────────────
@@ -1301,7 +1307,7 @@ fn apply_captured(
 /// No-op (returns Ok) if the tweak is not currently applied.
 pub fn revert(id: &str) -> Result<bool, String> {
     let _guard = lock_optimization_state()?;
-    let tweak = find_tweak(id).ok_or_else(|| format!("Unknown optimization: {id}"))?;
+    let tweak = find_tweak_for_revert(id).ok_or_else(|| format!("Unknown optimization: {id}"))?;
 
     let mut snapshots = load_all()?;
     let Some(snapshot) = snapshots.get(id).cloned() else {
@@ -1336,6 +1342,33 @@ pub fn revert(id: &str) -> Result<bool, String> {
             snapshots.remove(id);
             save_all(&snapshots)?;
             Ok(tweak.requires_reboot)
+        }
+    }
+}
+
+/// Best-effort rollback of every optimization snapshot during uninstall.
+///
+/// Logs individual revert errors without aborting uninstall so a single
+/// unreadable or locked setting never prevents remaining tweaks from being
+/// restored. Failed tweaks keep their rollback record for a later retry.
+pub fn cleanup_for_uninstall() {
+    let ids = match active_ids() {
+        Ok(ids) => ids,
+        Err(error) => {
+            log::warn!("Cleanup: could not load Windows optimization snapshots: {error}");
+            return;
+        }
+    };
+    if ids.is_empty() {
+        return;
+    }
+    log::info!(
+        "Cleanup: reverting {} applied Windows optimization(s)",
+        ids.len()
+    );
+    for id in ids {
+        if let Err(error) = revert(&id) {
+            log::warn!("Cleanup: failed to revert optimization '{id}': {error}");
         }
     }
 }
@@ -2016,7 +2049,7 @@ mod tests {
     #[test]
     fn catalog_power_backups_use_known_native_ids_and_reject_unknown_inputs() {
         use windows::core::GUID;
-        for tweak in TWEAKS {
+        for tweak in TWEAKS.iter().chain(RETIRED_TWEAKS.iter()) {
             for action in tweak.actions {
                 if let Action::PowerAc {
                     subgroup, setting, ..
@@ -2318,7 +2351,7 @@ mod tests {
         // and escaped strings can still push the combined catalog over its cap.
         let string = "\u{0001}".repeat(crate::registry_value::MAX_VALUE_BYTES / 2 - 1);
         let mut oversized = before;
-        for tweak in TWEAKS {
+        for tweak in TWEAKS.iter().chain(RETIRED_TWEAKS.iter()) {
             let captured: Vec<_> = tweak
                 .actions
                 .iter()
@@ -2357,76 +2390,91 @@ mod tests {
 
     #[test]
     fn catalog_matches_frontend_ids() {
-        // Keep this list in lockstep with src/components/optimization/optimizationCatalog.ts
+        // Keep this list in lockstep with swifttunnel-gui/src/ui/optimize.rs
         let expected = [
+            "windowed_games_optimizations_enable",
+            "game_bar_dvr_disable",
+            "game_mode_enable",
+            "hags_enable",
+            "foreground_boost_priority",
+            "graphics_perf_svc_disable",
+            "sysmain_pause",
+            "diagtrack_disable",
+            "power_throttling_disable",
+            "core_parking_disable",
+            "background_apps_disable",
+            "global_timer_resolution_default",
+            "afd_fast_datagram_buffers",
             "mouse_acceleration_disable",
+            "sticky_keys_disable",
+            "windows_key_disable",
+            "notifications_disable",
+            "vbs_disable",
+        ];
+        for id in expected {
+            assert!(find_tweak(id).is_some(), "missing tweak: {id}");
+        }
+        assert_eq!(TWEAKS.len(), expected.len());
+
+        let retired = [
             "visual_effects_performance",
             "transparency_disable",
-            "background_apps_disable",
-            "game_mode_enable",
             "widgets_disable",
             "startup_delay_disable",
             "action_center_disable",
-            "live_tiles_disable",
-            "fax_service_disable",
-            "foreground_boost_priority",
-            "windowed_games_optimizations_enable",
             "windows_ads_suggestions_disable",
             "search_web_suggestions_disable",
             "error_reporting_disable",
-            "vbs_disable",
             "onedrive_disable",
             "windows_auto_updates_disable",
             "browser_hardware_accel_disable",
             "cpu_mitigations_disable",
             "smartscreen_disable",
             "driver_updates_disable",
-            "game_bar_dvr_disable",
-            "power_throttling_disable",
-            "core_parking_disable",
-            "sysmain_pause",
-            "hags_enable",
             "telemetry_tasks_disable",
-            "diagtrack_disable",
             "menu_show_delay_fast",
             "xbox_services_disable",
             "shortcut_suffix_disable",
             "explorer_compact_mode",
-            "sticky_keys_disable",
             "classic_context_menu_enable",
             "storage_sense_disable",
-            "notifications_disable",
             "lock_screen_disable",
             "lock_screen_blur_disable",
-            "cortana_disable",
-            "windows_key_disable",
             "su_app_timeouts",
-            "su_auto_end_tasks",
             "su_foreground_lock",
             "su_system_responsiveness",
-            "su_ntfs_bookkeeping",
-            "su_ntfs_memory",
-            "su_disable_paging_exec",
             "su_wait_kill_service",
-            "su_disable_auto_defrag",
             "su_disable_settings_suggestions",
             "su_keyboard_response",
             "su_disable_autoplay",
-            "su_tcp_ttl",
-            "su_tcp_pmtu",
-            "su_tcp_window_scaling",
-            "su_dns_cache",
-            "su_qos_bandwidth",
             "su_edge_personalization",
             "su_svc_remote_registry",
             "su_svc_peer_networking",
             "su_svc_webclient",
             "su_svc_winrm",
+            "live_tiles_disable",
+            "fax_service_disable",
+            "cortana_disable",
+            "su_auto_end_tasks",
+            "su_ntfs_bookkeeping",
+            "su_ntfs_memory",
+            "su_disable_paging_exec",
+            "su_disable_auto_defrag",
+            "su_tcp_ttl",
+            "su_tcp_pmtu",
+            "su_tcp_window_scaling",
+            "su_dns_cache",
+            "su_qos_bandwidth",
         ];
-        for id in expected {
-            assert!(find_tweak(id).is_some(), "missing tweak: {id}");
+        for id in retired {
+            assert!(find_tweak(id).is_none(), "retired tweak still active: {id}");
+            assert!(
+                find_tweak_for_revert(id).is_some(),
+                "retired tweak cannot be reverted: {id}"
+            );
+            assert!(apply(id).is_err(), "retired tweak must refuse apply: {id}");
         }
-        assert_eq!(TWEAKS.len(), expected.len());
+        assert_eq!(RETIRED_TWEAKS.len(), retired.len());
     }
 
     #[test]

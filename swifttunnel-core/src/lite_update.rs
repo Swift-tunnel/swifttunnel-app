@@ -182,6 +182,7 @@ pub async fn check_for_update(current_version: &str) -> Result<Option<AvailableU
         .ok_or("the latest release publishes no Lite installer")?;
     let asset = asset_for_this_build(assets)
         .ok_or("the latest release has no Lite installer for this architecture")?;
+    validate_asset_url(&asset.url)?;
 
     Ok(Some(AvailableUpdate {
         version: latest,
@@ -191,6 +192,26 @@ pub async fn check_for_update(current_version: &str) -> Result<Option<AvailableU
         sha256: asset.sha256.clone(),
         size: asset.size,
     }))
+}
+
+/// Pin manifest installer URLs to the official SwiftTunnel GitHub release origin
+/// so even a compromised manifest server cannot redirect downloads elsewhere.
+fn validate_asset_url(url: &str) -> Result<(), String> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| format!("the update manifest gave an invalid download URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err("the update download URL must use HTTPS".into());
+    }
+    if !matches!(parsed.host_str(), Some("github.com")) {
+        return Err("the update download URL must be hosted on github.com".into());
+    }
+    if !parsed
+        .path()
+        .starts_with("/Swift-tunnel/swifttunnel-app/releases/download/")
+    {
+        return Err("the update download URL is outside SwiftTunnel's GitHub releases".into());
+    }
+    Ok(())
 }
 
 /// Download the installer, check it against the manifest, and save it.

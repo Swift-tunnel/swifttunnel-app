@@ -384,8 +384,12 @@ pub struct SplitTunnelDriver {
     stop_flag: Arc<AtomicBool>,
 }
 
-unsafe impl Send for SplitTunnelDriver {}
-unsafe impl Sync for SplitTunnelDriver {}
+// Compile-time check that SplitTunnelDriver remains Send + Sync via its fields
+// without requiring unsafe impls.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<SplitTunnelDriver>();
+};
 
 impl SplitTunnelDriver {
     pub fn new() -> Self {

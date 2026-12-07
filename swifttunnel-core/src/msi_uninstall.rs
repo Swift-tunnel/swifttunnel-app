@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn family_matches_the_desktop_package() {
-        let config = include_str!("../../swifttunnel-desktop/src-tauri/tauri.conf.json");
+        let config = include_str!("../../swifttunnel-gui/Cargo.toml");
         assert!(
             config
                 .to_ascii_uppercase()

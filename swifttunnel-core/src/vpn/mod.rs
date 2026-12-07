@@ -17,6 +17,7 @@
 //! - connection.rs: Connection state machine and lifecycle management
 //! - servers.rs: Server list and latency measurement
 
+pub mod adapter_selector;
 pub mod auto_routing;
 pub mod bypass_diag;
 mod cloud_game_routes;

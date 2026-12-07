@@ -1,0 +1,23 @@
+[package]
+name = "swifttunnel-gui"
+version = "4.0.0"
+edition = "2024"
+authors = ["SwiftTunnel <support@swifttunnel.net>"]
+description = "SwiftTunnel native GPUI desktop client"
+
+[package.metadata.wix]
+upgrade_code = "E8A8D9AE-1DDB-53D0-BCF4-8268BDDC947D"
+
+[[bin]]
+name = "SwiftTunnel"
+path = "src/main.rs"
+
+[dependencies]
+swifttunnel-core = { path = "../swifttunnel-core" }
+gpui = "0.2.2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+parking_lot = "0.12"
+log = "0.4"
+env_logger = { version = "0.11", default-features = false, features = ["humantime"] }
+thiserror = "1.0"
+dirs = "5.0"

@@ -34,6 +34,37 @@ fn startup_command_for_exe(exe_path: &Path) -> String {
     format!("\"{}\" {}", exe_path.display(), STARTUP_FLAG)
 }
 
+#[cfg(windows)]
+fn sync_elevated_logon_task(exe_path: &Path, enabled: bool) -> Result<(), String> {
+    if enabled {
+        let task_cmd = format!("\"{}\" {}", exe_path.display(), STARTUP_FLAG);
+        let output = crate::hidden_command("schtasks")
+            .args([
+                "/Create",
+                "/TN",
+                RUN_VALUE_APP,
+                "/TR",
+                &task_cmd,
+                "/SC",
+                "ONLOGON",
+                "/RL",
+                "HIGHEST",
+                "/F",
+            ])
+            .output()
+            .map_err(|e| format!("Failed to run schtasks: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(format!("Failed to register elevated logon task: {stderr}"));
+        }
+    } else {
+        let _ = crate::hidden_command("schtasks")
+            .args(["/Delete", "/TN", RUN_VALUE_APP, "/F"])
+            .output();
+    }
+    Ok(())
+}
+
 /// Register this executable, or disable startup for both SwiftTunnel clients.
 #[cfg(windows)]
 pub fn sync_run_on_startup(value_name: &str, enabled: bool) -> Result<(), String> {
@@ -46,6 +77,18 @@ pub fn sync_run_on_startup(value_name: &str, enabled: bool) -> Result<(), String
     if enabled {
         let exe_path =
             std::env::current_exe().map_err(|e| format!("Failed to resolve executable: {}", e))?;
+
+        // Windows silently ignores HKCU\...\Run entries for requireAdministrator
+        // executables. When elevated, register an ONLOGON /RL HIGHEST scheduled
+        // task so Start with Windows launches SwiftTunnel cleanly without UAC.
+        if value_name == RUN_VALUE_APP && crate::utils::is_administrator() {
+            sync_elevated_logon_task(&exe_path, true)?;
+            if let Ok(run_key) = hkcu.open_subkey_with_flags(RUN_KEY_PATH, KEY_SET_VALUE) {
+                let _ = run_key.delete_value(RUN_VALUE_APP);
+            }
+            return Ok(());
+        }
+
         let command = startup_command_for_exe(&exe_path);
         let (run_key, _) = hkcu
             .create_subkey_with_flags(RUN_KEY_PATH, KEY_QUERY_VALUE | KEY_SET_VALUE)
@@ -65,6 +108,7 @@ pub fn sync_run_on_startup(value_name: &str, enabled: bool) -> Result<(), String
             .set_value(value_name, &command)
             .map_err(|e| format!("Failed to set startup registry value: {}", e))?;
     } else {
+        let _ = sync_elevated_logon_task(Path::new(""), false);
         let run_key = match hkcu.open_subkey_with_flags(RUN_KEY_PATH, KEY_SET_VALUE) {
             Ok(key) => key,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
@@ -185,6 +229,9 @@ pub fn remove_all_run_entries() {
         if spare == Some(value) {
             log::info!("leaving the {value} startup entry: that client is still installed");
             continue;
+        }
+        if value == RUN_VALUE_APP {
+            let _ = sync_elevated_logon_task(Path::new(""), false);
         }
         match run_key.delete_value(value) {
             Ok(()) => log::info!("removed the {value} startup entry"),

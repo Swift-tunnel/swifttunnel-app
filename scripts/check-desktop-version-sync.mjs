@@ -4,24 +4,14 @@ import { fileURLToPath } from "node:url";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, "..");
-const cargoPath = path.join(
-  repoRoot,
-  "swifttunnel-desktop",
-  "src-tauri",
-  "Cargo.toml",
-);
-const tauriPath = path.join(
-  repoRoot,
-  "swifttunnel-desktop",
-  "src-tauri",
-  "tauri.conf.json",
-);
+const guiPath = path.join(repoRoot, "swifttunnel-gui", "Cargo.toml");
+const corePath = path.join(repoRoot, "swifttunnel-core", "Cargo.toml");
 // Lite is a second client of the same product and reports its own crate
 // version to the API. Left out of this check it drifted, and the version gate
 // then refused the newest build in the product as too old to connect.
 const litePath = path.join(repoRoot, "swifttunnel-lite", "Cargo.toml");
 
-function readCargoVersion(file = cargoPath) {
+function readCargoVersion(file) {
   const cargoToml = fs.readFileSync(file, "utf8");
   const match = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
   if (!match) {
@@ -30,36 +20,28 @@ function readCargoVersion(file = cargoPath) {
   return match[1].trim();
 }
 
-function readTauriVersion() {
-  const tauriConfig = JSON.parse(fs.readFileSync(tauriPath, "utf8"));
-  if (!tauriConfig.version || typeof tauriConfig.version !== "string") {
-    throw new Error(`Could not read version from ${tauriPath}`);
-  }
-  return tauriConfig.version.trim();
-}
-
 const expectedVersion = process.argv[2]?.trim();
-const cargoVersion = readCargoVersion();
-const tauriVersion = readTauriVersion();
+const guiVersion = readCargoVersion(guiPath);
+const coreVersion = readCargoVersion(corePath);
 const liteVersion = readCargoVersion(litePath);
 
-if (cargoVersion !== tauriVersion) {
+if (coreVersion !== guiVersion) {
   throw new Error(
-    `Desktop version mismatch: Cargo.toml=${cargoVersion} tauri.conf.json=${tauriVersion}`,
+    `Core/GUI version mismatch: swifttunnel-core=${coreVersion} swifttunnel-gui=${guiVersion}`,
   );
 }
 
-if (liteVersion !== cargoVersion) {
+if (liteVersion !== guiVersion) {
   throw new Error(
-    `Lite version mismatch: swifttunnel-lite/Cargo.toml=${liteVersion} desktop=${cargoVersion}. ` +
+    `Lite version mismatch: swifttunnel-lite/Cargo.toml=${liteVersion} gui=${guiVersion}. ` +
       `Lite reports its crate version to the API, so a stale one here is refused by the client version gate.`,
   );
 }
 
-if (expectedVersion && cargoVersion !== expectedVersion) {
+if (expectedVersion && guiVersion !== expectedVersion) {
   throw new Error(
-    `Desktop version mismatch: expected=${expectedVersion} actual=${cargoVersion}`,
+    `Desktop version mismatch: expected=${expectedVersion} actual=${guiVersion}`,
   );
 }
 
-console.log(`Desktop and Lite versions are in sync at ${cargoVersion}`);
+console.log(`GUI, Core, and Lite versions are in sync at ${guiVersion}`);

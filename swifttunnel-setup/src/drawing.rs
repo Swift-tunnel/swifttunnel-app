@@ -182,7 +182,7 @@ struct Logo {
 }
 fn logo_pixels() -> Option<Logo> {
     let mut reader = png::Decoder::new(Cursor::new(include_bytes!(
-        "../../swifttunnel-desktop/src-tauri/icons/128x128@2x.png"
+        "../../swifttunnel-gui/icons/128x128@2x.png"
     )))
     .read_info()
     .ok()?;

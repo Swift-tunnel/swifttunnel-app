@@ -497,10 +497,8 @@ impl RobloxOptimizer {
 
         self.apply_xml_settings(&settings_path, config)?;
 
-        // Apply FFlag optimizations (ultraboost) — always attempted regardless
-        // of whether the XML settings step succeeded. FFlags live in a separate
-        // file (ClientAppSettings.json) inside the Roblox version folder and are
-        // independent of GlobalBasicSettings.
+        // Apply FFlag optimizations (ultraboost) to ClientAppSettings.json
+        // inside the Roblox version folder.
         if let Err(e) = self.apply_client_fflags(config) {
             let msg = format!("Could not apply FFlag optimizations: {}", e);
             warn!("{}", msg);
@@ -722,7 +720,6 @@ impl RobloxOptimizer {
     }
 
     fn write_gpu_preference_snapshot(path: &Path, snapshot: &GpuPreferenceSnapshot) -> Result<()> {
-        use std::io::Write;
         if snapshot.values.is_empty() {
             match fs::remove_file(path) {
                 Ok(()) => {}
@@ -738,31 +735,13 @@ impl RobloxOptimizer {
             path.parent()
                 .ok_or_else(|| anyhow::anyhow!("Invalid GPU recovery path"))?,
         )?;
-        let temporary = path.with_extension(format!(
-            "{}.{:032x}.tmp",
-            std::process::id(),
-            rand::random::<u128>()
-        ));
         let bytes = serde_json::to_vec_pretty(snapshot)?;
         if bytes.len() > 256 * 1024 {
             return Err(anyhow::anyhow!(
                 "GPU recovery record exceeds its size limit"
             ));
         }
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        let result = (|| -> std::io::Result<()> {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temporary, path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
-        }
-        result.map_err(Into::into)
+        crate::atomic_file::replace(path, &bytes).map_err(Into::into)
     }
 
     fn gpu_preference_restore_action(
@@ -843,6 +822,12 @@ impl RobloxOptimizer {
         let quality_value = self.graphics_quality_to_int(&config.graphics_quality);
         content = self.set_xml_int_value(&content, "GraphicsQualityLevel", quality_value);
         content = self.set_xml_token_value(&content, "SavedQualityLevel", quality_value);
+        if config.ultraboost || quality_value == 1 {
+            // Roblox 0.749 honors GraphicsOptimizationMode=1 (Performance) and
+            // ReducedMotion=true in GlobalBasicSettings_13.xml.
+            content = self.set_xml_token_value(&content, "GraphicsOptimizationMode", 1);
+            content = self.set_xml_bool_value(&content, "ReducedMotion", true);
+        }
         info!("Set graphics quality to level: {}", quality_value);
 
         // Apply windowed resolution and fullscreen defaults.
@@ -863,6 +848,15 @@ impl RobloxOptimizer {
         // Write updated content back
         self.replace_settings_file(settings_path, content.as_bytes())?;
 
+        // Reset stale per-place FRM overrides in `frm.cfg` when lowest quality
+        // or Ultraboost is active: Roblox 0.749 can ignore
+        // DFIntDebugFRMQualityLevelOverride=1 if frm.cfg pins a higher level.
+        if (config.ultraboost || quality_value == 1)
+            && let Some(roblox_dir) = settings_path.parent()
+        {
+            Self::reset_frm_cfg_overrides(roblox_dir);
+        }
+
         // Note: We no longer set the file to read-only. Setting it read-only
         // caused Roblox to fail with "Failed to apply critical settings" because
         // Roblox needs to write to this file during its startup sequence.
@@ -870,6 +864,22 @@ impl RobloxOptimizer {
         // will re-detect and re-apply them when needed.
 
         Ok(())
+    }
+
+    /// Remove stale per-place FRM quality overrides (`frm.cfg`) next to
+    /// `GlobalBasicSettings_13.xml` so Roblox 0.749 applies the configured
+    /// GraphicsQualityLevel and DFIntDebugFRMQualityLevelOverride=1 cleanly.
+    fn reset_frm_cfg_overrides(roblox_dir: &Path) {
+        let frm_cfg = roblox_dir.join("frm.cfg");
+        if frm_cfg.is_file() && crate::roblox_native_launch::safe_path(&frm_cfg).is_ok() {
+            match fs::remove_file(&frm_cfg) {
+                Ok(()) => info!(
+                    "Reset stale Roblox per-place FRM overrides at {:?}",
+                    frm_cfg
+                ),
+                Err(e) => warn!("Could not reset {:?}: {}", frm_cfg, e),
+            }
+        }
     }
 
     /// Convert GraphicsQuality enum to integer value
@@ -1462,47 +1472,30 @@ impl RobloxOptimizer {
     //  ULTRABOOST FFLAGS
     // ═══════════════════════════════════════════════════════════════════════════════
 
-    /// Allowlisted performance FFlags applied by Ultraboost.
+    /// Verified zero-breakage Roblox 0.749 allowlisted performance FFlags.
     ///
-    /// Every entry was verified against Roblox's Sept-2025 client FFlag
-    /// allowlist; non-allowlisted flags are silently ignored by the engine
-    /// and are intentionally not written here. Additions over the prior
-    /// version:
-    ///   * `DFFlagDebugPauseVoxelizer=True` — pauses the voxel-lighting
-    ///     voxelizer thread, cutting CPU work in scenes with Voxel
-    ///     dynamic lighting (most legacy games).
-    ///   * Four CSG LOD switching distances pinned at `0` — forces the
-    ///     lowest-poly LOD bucket at the shortest possible distance.
-    ///   * `FFlagDebugGraphicsPreferVulkan=False` /
-    ///     `FFlagDebugGraphicsPreferOpenGL=False` — defensive negations so
-    ///     a bootstrapper preset cannot silently undo our D3D11 selection
-    ///     (Vulkan on Roblox/Windows is unofficial and crash-prone).
-    ///
-    /// `DFIntDebugFRMQualityLevelOverride` is `1` (lowest) instead of the
-    /// prior `4`; Roblox's FRM quality scales 1-21 and community
-    /// performance presets use the minimum for maximum FPS.
-    ///
-    /// `FIntDebugForceMSAASamples` is `1` instead of `0` because Roblox's
-    /// client allowlist accepts 1x/2x/4x MSAA samples. A value of `0` can be
-    /// ignored, leaving anti-aliasing at the user's previous/default quality.
+    /// A/B benchmarked on bare-metal Windows 11 + Roblox 0.749 D3D11 with zero
+    /// `Denied` warnings in client logs:
+    ///   * Forces D3D11 (Vulkan regressed TSB from ~870 FPS / Independent Flip
+    ///     down to 560 FPS / Composed Copy with GPU GDI).
+    ///   * Disables MSAA (`0`), grass distance/motion (`0`), voxelizer thread,
+    ///     and pins CSG LOD switching distances to `0`.
+    ///   * Enables manual Alt+Enter fullscreen switching.
+    ///   * Intentionally excludes `DFIntTextureQualityOverride=0` (breaks
+    ///     thumbnails) and `DFFlagDisableDPIScale` (breaks UI scaling).
     const ULTRABOOST_FFLAGS: &[(&str, &str)] = &[
-        ("FFlagHandleAltEnterFullscreenManually", "False"),
         ("FFlagDebugGraphicsPreferD3D11", "True"),
-        ("FFlagDebugGraphicsPreferVulkan", "False"),
-        ("FFlagDebugGraphicsPreferOpenGL", "False"),
-        ("FIntDebugForceMSAASamples", "1"),
-        ("DFFlagTextureQualityOverrideEnabled", "True"),
-        ("DFIntTextureQualityOverride", "0"),
         ("DFIntDebugFRMQualityLevelOverride", "1"),
-        ("FFlagDebugSkyGray", "True"),
+        ("DFFlagDebugPauseVoxelizer", "True"),
+        ("FIntDebugForceMSAASamples", "0"),
         ("FIntFRMMinGrassDistance", "0"),
         ("FIntFRMMaxGrassDistance", "0"),
-        ("FIntGrassMovementReducedMotionFactor", "0"),
-        ("DFFlagDebugPauseVoxelizer", "True"),
         ("DFIntCSGLevelOfDetailSwitchingDistance", "0"),
         ("DFIntCSGLevelOfDetailSwitchingDistanceL12", "0"),
         ("DFIntCSGLevelOfDetailSwitchingDistanceL23", "0"),
         ("DFIntCSGLevelOfDetailSwitchingDistanceL34", "0"),
+        ("FIntGrassMovementReducedMotionFactor", "0"),
+        ("FFlagHandleAltEnterFullscreenManually", "True"),
     ];
 
     /// Roblox's local client configuration FFlag allowlist accepted by Custom
@@ -1514,10 +1507,10 @@ impl RobloxOptimizer {
         ("DFIntCSGLevelOfDetailSwitchingDistanceL12", "0"),
         ("DFIntCSGLevelOfDetailSwitchingDistanceL23", "0"),
         ("DFIntCSGLevelOfDetailSwitchingDistanceL34", "0"),
-        ("FFlagHandleAltEnterFullscreenManually", "False"),
+        ("FFlagHandleAltEnterFullscreenManually", "True"),
         ("DFFlagTextureQualityOverrideEnabled", "True"),
         ("DFIntTextureQualityOverride", "0"),
-        ("FIntDebugForceMSAASamples", "1"),
+        ("FIntDebugForceMSAASamples", "0"),
         ("DFFlagDisableDPIScale", "False"),
         ("FFlagDebugGraphicsPreferD3D11", "True"),
         ("FFlagDebugSkyGray", "True"),
@@ -1536,12 +1529,6 @@ impl RobloxOptimizer {
     const FPS_UNLOCK_FFLAG: &str = "DFIntTaskSchedulerTargetFps";
 
     /// Old blocked FFlags that must be cleaned up from previous versions.
-    ///
-    /// `DFFlagDebugPauseVoxelizer` was previously listed here because earlier
-    /// builds wrote it as a disabled override. It is now actively part of
-    /// `ULTRABOOST_FFLAGS` (it's allowlisted and yields a real CPU lift on
-    /// voxel-lighting scenes), so removing it from the cleanup list prevents
-    /// us from immediately stripping our own write.
     const LEGACY_BLOCKED_FFLAGS: &[&str] = &[
         "DFIntDebugDynamicRenderKiloPixels",
         "FIntRenderShadowIntensity",
@@ -1549,11 +1536,17 @@ impl RobloxOptimizer {
         "FIntDebugTextureManagerSkipMips",
     ];
 
-    /// Former SwiftTunnel UltraBoost entries that should be removed from
-    /// existing ClientAppSettings. `DFFlagDisableDPIScale` is a valid Roblox
-    /// client flag, but it favors sharper high-DPI rendering over maximum FPS
-    /// so it is no longer written by Ultraboost.
-    const REMOVED_ULTRABOOST_FFLAGS: &[&str] = &["DFFlagDisableDPIScale"];
+    /// Former SwiftTunnel UltraBoost entries that should be stripped from
+    /// existing ClientAppSettings (thumbnail-breaking texture overrides,
+    /// DPI scale disable, gray sky, and redundant renderer negations).
+    const REMOVED_ULTRABOOST_FFLAGS: &[&str] = &[
+        "DFFlagDisableDPIScale",
+        "DFFlagTextureQualityOverrideEnabled",
+        "DFIntTextureQualityOverride",
+        "FFlagDebugSkyGray",
+        "FFlagDebugGraphicsPreferVulkan",
+        "FFlagDebugGraphicsPreferOpenGL",
+    ];
 
     /// Check a custom FFlag payload without writing anything.
     ///
@@ -2522,16 +2515,11 @@ impl RobloxOptimizer {
             settings.remove(*key);
         }
         if config.ultraboost {
-            // Insert all ultraboost FFlags
+            // Insert all ultraboost FFlags (already cleared above via CUSTOM_FFLAG_ALLOWLIST)
             for (key, value) in Self::ULTRABOOST_FFLAGS {
                 settings.insert(key.to_string(), serde_json::json!(value));
             }
             info!("Ultraboost FFlags applied");
-        } else {
-            // Remove all ultraboost FFlags
-            for (key, _) in Self::ULTRABOOST_FFLAGS {
-                settings.remove(*key);
-            }
         }
 
         let custom_fflags = Self::parse_custom_fflags(config)?;
@@ -4892,7 +4880,9 @@ mod tests {
             client_settings.join("ClientAppSettings.json"),
             r#"{
   "FFlagDebugGraphicsPreferD3D11": "True",
-  "FIntDebugForceMSAASamples": "0",
+  "DFFlagTextureQualityOverrideEnabled": "True",
+  "DFIntTextureQualityOverride": "0",
+  "FIntDebugForceMSAASamples": "1",
   "FStringUserOwnedFlag": "keep-me"
 }"#,
         )
@@ -4911,18 +4901,23 @@ mod tests {
         let settings: HashMap<String, serde_json::Value> = serde_json::from_str(&content).unwrap();
         assert_eq!(
             settings.get("DFFlagTextureQualityOverrideEnabled"),
-            Some(&serde_json::json!("True")),
-            "startup reapply must add the low-texture override for existing Ultraboost users"
+            None,
+            "thumbnail-breaking texture override flag must be stripped on upgrade"
         );
         assert_eq!(
             settings.get("DFIntTextureQualityOverride"),
-            Some(&serde_json::json!("0")),
-            "startup reapply must pin Roblox to its lowest texture-quality preset"
+            None,
+            "thumbnail-breaking texture quality override must be stripped on upgrade"
         );
         assert_eq!(
             settings.get("FIntDebugForceMSAASamples"),
-            Some(&serde_json::json!("1")),
-            "older Ultraboost installs using the ignored 0x MSAA value must migrate to 1x"
+            Some(&serde_json::json!("0")),
+            "0.749 allowlisted MSAA override must be 0"
+        );
+        assert_eq!(
+            settings.get("FFlagHandleAltEnterFullscreenManually"),
+            Some(&serde_json::json!("True")),
+            "manual Alt+Enter fullscreen flag must be True"
         );
         assert_eq!(
             settings.get("FStringUserOwnedFlag"),
@@ -5276,19 +5271,16 @@ mod tests {
 
     #[test]
     fn ultraboost_fflags_count() {
-        // 10 originals + Vulkan/OpenGL defensive negations + 5 new allowlisted
-        // perf flags (DFFlagDebugPauseVoxelizer + 4 CSG LOD distance entries).
+        // 12 verified zero-breakage Roblox 0.749 allowlisted performance flags.
         assert_eq!(
             RobloxOptimizer::ULTRABOOST_FFLAGS.len(),
-            17,
-            "Expected 17 ultraboost FFlags"
+            12,
+            "Expected 12 ultraboost FFlags"
         );
     }
 
     #[test]
     fn legacy_blocked_fflags_count() {
-        // DFFlagDebugPauseVoxelizer moved out of LEGACY_BLOCKED_FFLAGS because
-        // it is now an active Ultraboost flag (allowlisted and useful).
         assert_eq!(
             RobloxOptimizer::LEGACY_BLOCKED_FFLAGS.len(),
             4,
@@ -5300,8 +5292,8 @@ mod tests {
     fn removed_ultraboost_fflags_count() {
         assert_eq!(
             RobloxOptimizer::REMOVED_ULTRABOOST_FFLAGS.len(),
-            1,
-            "Expected 1 retired ultraboost FFlag"
+            6,
+            "Expected 6 retired ultraboost FFlags"
         );
     }
 

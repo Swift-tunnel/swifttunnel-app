@@ -801,8 +801,10 @@ pub struct UdpRelay {
     /// Consecutive inbound packets that failed to inject into the local stack since the
     /// last successful inject. Used to detect data-plane failure that pongs would otherwise mask.
     inject_error_streak: AtomicU32,
-    /// Last time the current relay provided liveness evidence.
-    last_receive_time: parking_lot::Mutex<Option<Instant>>,
+    /// Last monotonic timestamp (ms, >= 1; 0 = never received) when the current
+    /// relay provided liveness evidence. Lock-free so the per-packet inbound hot
+    /// path never takes a mutex or invokes QPC.
+    last_receive_ms: AtomicU64,
     /// First outbound activity since creation or relay switch.
     first_outbound_time: parking_lot::Mutex<Option<Instant>>,
     /// Lock-free "already recorded" hint for `first_outbound_time`, so the
@@ -894,38 +896,60 @@ impl UdpRelay {
             .set_write_timeout(Some(SEND_TIMEOUT))
             .context("Failed to set write timeout")?;
 
-        // Increase send and receive buffers to 256KB to handle burst traffic
-        // Default Windows SO_SNDBUF is only 8KB which causes WouldBlock under
-        // Roblox's 30-60 packets/sec rate, leading to silent packet drops (Error 277)
+        // Increase receive buffer to 1 MiB and send buffer to 512 KiB to absorb
+        // Roblox bursts without kernel UDP drops (default Windows SO_SNDBUF is 8 KB).
+        // Also disable SIO_UDP_CONNRESET so stray ICMP Port Unreachable responses
+        // never stall the inbound receive loop with WSAECONNRESET (10054).
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawSocket;
             let raw = socket.as_raw_socket();
-            let buf_size: i32 = 256 * 1024;
+            let rcv_buf_size: i32 = 1024 * 1024;
+            let snd_buf_size: i32 = 512 * 1024;
             let sock = windows::Win32::Networking::WinSock::SOCKET(raw as usize);
 
             unsafe {
-                let buf_bytes = std::slice::from_raw_parts(&buf_size as *const i32 as *const u8, 4);
+                let rcv_bytes =
+                    std::slice::from_raw_parts(&rcv_buf_size as *const i32 as *const u8, 4);
 
                 let result = windows::Win32::Networking::WinSock::setsockopt(
                     sock,
                     windows::Win32::Networking::WinSock::SOL_SOCKET,
                     windows::Win32::Networking::WinSock::SO_RCVBUF,
-                    Some(buf_bytes),
+                    Some(rcv_bytes),
                 );
                 if result != 0 {
-                    log::warn!("UDP Relay: Failed to set SO_RCVBUF to 256KB, using default");
+                    log::warn!("UDP Relay: Failed to set SO_RCVBUF to 1MB, using default");
                 }
 
+                let snd_bytes =
+                    std::slice::from_raw_parts(&snd_buf_size as *const i32 as *const u8, 4);
                 let result = windows::Win32::Networking::WinSock::setsockopt(
                     sock,
                     windows::Win32::Networking::WinSock::SOL_SOCKET,
                     windows::Win32::Networking::WinSock::SO_SNDBUF,
-                    Some(buf_bytes),
+                    Some(snd_bytes),
                 );
                 if result != 0 {
-                    log::warn!("UDP Relay: Failed to set SO_SNDBUF to 256KB, using default");
+                    log::warn!("UDP Relay: Failed to set SO_SNDBUF to 512KB, using default");
                 }
+
+                // Disable SIO_UDP_CONNRESET (0x9800000C) so ICMP Port Unreachable
+                // never injects WSAECONNRESET into recv_from on an unconnected UDP socket.
+                const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+                let mut new_behavior: u32 = 0; // FALSE
+                let mut bytes_returned: u32 = 0;
+                let _ = windows::Win32::Networking::WinSock::WSAIoctl(
+                    sock,
+                    SIO_UDP_CONNRESET,
+                    Some(&mut new_behavior as *mut u32 as *const std::ffi::c_void),
+                    std::mem::size_of::<u32>() as u32,
+                    None,
+                    0,
+                    &mut bytes_returned,
+                    None,
+                    None,
+                );
 
                 // Windows only honors user-set IP_TOS when DisableUserTOSSetting=0.
                 // The latency network boost sets that registry value and also installs
@@ -984,85 +1008,112 @@ impl UdpRelay {
                 // AssertUnwindSafe: captured state is either Arcs or owned values
                 // we're willing to abandon on panic; they're dropped either way.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    boost_tunnel_thread_priority("udp-relay-sender");
+
                     let mut last_relay_addr: Option<SocketAddr> = None;
                     let mut last_data_at: Option<Instant> = None;
                     let mut next_ping_at = Instant::now() + PING_INTERVAL;
+
+                    let dispatch_job = |job: OutboundJob,
+                                            now_ms: u64,
+                                            batch_now: &mut Option<Instant>,
+                                            last_relay_addr: &mut Option<SocketAddr>,
+                                            last_data_at: &mut Option<Instant>| {
+                        if should_drop_stale_outbound_job(job.kind, job.enqueued_at_ms, now_ms) {
+                            let drops =
+                                sender_stale_queue_drops.fetch_add(1, Ordering::Relaxed) + 1;
+                            if drops <= 5 || drops.is_power_of_two() {
+                                log::warn!(
+                                    "UDP Relay: Dropping stale queued data packet (age {}ms > {}ms, drop #{})",
+                                    now_ms.saturating_sub(job.enqueued_at_ms),
+                                    OUTBOUND_DATA_MAX_QUEUE_AGE_MS,
+                                    drops
+                                );
+                            }
+                            sender_pool.release(job.buf_idx);
+                            return;
+                        }
+
+                        if job.kind == OutboundJobKind::Data {
+                            let ts = *batch_now.get_or_insert_with(Instant::now);
+                            note_sender_activity(
+                                job.kind,
+                                job.addr,
+                                ts,
+                                last_relay_addr,
+                                last_data_at,
+                            );
+                        }
+
+                        // Send and release buffer slot.
+                        let bytes = unsafe { sender_pool.buffer(job.buf_idx) };
+                        match sender_socket.send_to(&bytes[..job.len], job.addr) {
+                            Ok(_) => record_relay_send_success(
+                                &sender_send_unreachable_streak,
+                                &sender_send_failure_streak,
+                            ),
+                            Err(e) => {
+                                record_relay_send_error(
+                                    &sender_send_errors,
+                                    &sender_relay_health,
+                                    &sender_send_unreachable_streak,
+                                    &sender_send_failure_streak,
+                                    &e,
+                                    job.addr,
+                                    "data",
+                                );
+                            }
+                        }
+                        sender_pool.release(job.buf_idx);
+                    };
 
                     loop {
                         if sender_stop.load(Ordering::Acquire) {
                             break;
                         }
 
-                        // Wait for outbound work, but wake periodically to service ping timing.
-                        let now = Instant::now();
-                        let timeout = sender_wait_timeout(
-                            sender_ping.enabled.load(Ordering::Acquire),
-                            last_data_at,
-                            next_ping_at,
-                            now,
-                        );
+                        let ping_enabled = sender_ping.enabled.load(Ordering::Acquire);
+                        let timeout = if !ping_enabled {
+                            Duration::from_millis(50)
+                        } else {
+                            sender_wait_timeout(true, last_data_at, next_ping_at, Instant::now())
+                        };
 
                         match outbound_rx.recv_timeout(timeout) {
-                            Ok(job) => {
+                            Ok(first_job) => {
                                 let now_ms = now_mono_ms();
-                                if should_drop_stale_outbound_job(
-                                    job.kind,
-                                    job.enqueued_at_ms,
+                                let mut batch_now: Option<Instant> = None;
+                                dispatch_job(
+                                    first_job,
                                     now_ms,
-                                ) {
-                                    let drops =
-                                        sender_stale_queue_drops.fetch_add(1, Ordering::Relaxed)
-                                            + 1;
-                                    if drops <= 5 || drops.is_power_of_two() {
-                                        log::warn!(
-                                            "UDP Relay: Dropping stale queued data packet (age {}ms > {}ms, drop #{})",
-                                            now_ms.saturating_sub(job.enqueued_at_ms),
-                                            OUTBOUND_DATA_MAX_QUEUE_AGE_MS,
-                                            drops
-                                        );
-                                    }
-                                    sender_pool.release(job.buf_idx);
-                                    continue;
-                                }
-
-                                note_sender_activity(
-                                    job.kind,
-                                    job.addr,
-                                    Instant::now(),
+                                    &mut batch_now,
                                     &mut last_relay_addr,
                                     &mut last_data_at,
                                 );
-
-                                // Send and release buffer slot.
-                                let bytes = unsafe { sender_pool.buffer(job.buf_idx) };
-                                match sender_socket.send_to(&bytes[..job.len], job.addr) {
-                                    Ok(_) => record_relay_send_success(
-                                        &sender_send_unreachable_streak,
-                                        &sender_send_failure_streak,
-                                    ),
-                                    Err(e) => {
-                                        record_relay_send_error(
-                                            &sender_send_errors,
-                                            &sender_relay_health,
-                                            &sender_send_unreachable_streak,
-                                            &sender_send_failure_streak,
-                                            &e,
-                                            job.addr,
-                                            "data",
-                                        );
+                                // Opportunistically drain any already-queued burst packets
+                                // without re-entering recv_timeout or re-reading QPC.
+                                for _ in 0..31 {
+                                    match outbound_rx.try_recv() {
+                                        Ok(job) => dispatch_job(
+                                            job,
+                                            now_ms,
+                                            &mut batch_now,
+                                            &mut last_relay_addr,
+                                            &mut last_data_at,
+                                        ),
+                                        Err(_) => break,
                                     }
                                 }
-                                sender_pool.release(job.buf_idx);
                             }
                             Err(channel::RecvTimeoutError::Timeout) => {}
                             Err(channel::RecvTimeoutError::Disconnected) => break,
                         }
 
-                        let now = Instant::now();
                         if !sender_ping.enabled.load(Ordering::Acquire) {
                             continue;
                         }
 
+                        let now = Instant::now();
                         let Some(relay_addr) = last_relay_addr else {
                             continue;
                         };
@@ -1220,7 +1271,7 @@ impl UdpRelay {
             relay_health,
             unanswered_keepalives: AtomicU32::new(0),
             inject_error_streak: AtomicU32::new(0),
-            last_receive_time: parking_lot::Mutex::new(None),
+            last_receive_ms: AtomicU64::new(0),
             first_outbound_time: parking_lot::Mutex::new(None),
             first_outbound_recorded: AtomicBool::new(false),
             sender_panicked,
@@ -1272,13 +1323,13 @@ impl UdpRelay {
         Ok(current_addr)
     }
 
-    fn record_current_relay_liveness(&self, now: Instant) {
-        self.last_activity_ms
-            .store(now_mono_ms(), Ordering::Relaxed);
+    fn record_current_relay_liveness(&self) {
+        let now_ms = now_mono_ms().max(1);
+        self.last_activity_ms.store(now_ms, Ordering::Relaxed);
         self.relay_health
             .store(RelayHealthState::Healthy as u8, Ordering::Relaxed);
         self.unanswered_keepalives.store(0, Ordering::Relaxed);
-        *self.last_receive_time.lock() = Some(now);
+        self.last_receive_ms.store(now_ms, Ordering::Relaxed);
     }
 
     /// Record the outcome of an inject attempt by the inbound receiver.
@@ -1311,11 +1362,11 @@ impl UdpRelay {
     }
 
     fn rollback_unanswered_keepalive(&self) {
-        let _ =
-            self.unanswered_keepalives
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                    Some(v.saturating_sub(1))
-                });
+        let _ = self
+            .unanswered_keepalives
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_sub(1))
+            });
     }
 
     /// Get the session ID as a u64 for logging
@@ -1359,6 +1410,18 @@ impl UdpRelay {
     #[cfg(not(windows))]
     pub fn relay_path_mtu_refresh_due(&self) -> bool {
         false
+    }
+
+    /// Refresh the cached relay path MTU if its refresh interval has elapsed.
+    /// Called from the background V3 inbound receiver housekeeping loop so the
+    /// packet reader hot path never blocks on IP Helper lookups or spawns
+    /// fallback worker threads just to trigger MTU refreshes.
+    pub fn refresh_path_mtu_if_due(&self) {
+        #[cfg(windows)]
+        {
+            let current_addr = **self.relay_addr.load();
+            self.maybe_refresh_relay_path_mtu(current_addr);
+        }
     }
 
     #[cfg(windows)]
@@ -1769,7 +1832,7 @@ impl UdpRelay {
     pub fn forward_outbound(&self, payload: &[u8]) -> Result<RelaySendOutcome> {
         let current_addr = **self.relay_addr.load();
         self.maybe_refresh_relay_path_mtu(current_addr);
-        self.forward_outbound_to_addr(payload, current_addr)
+        self.forward_outbound_to_addr(payload, current_addr, |_| {})
     }
 
     /// Forward a packet without doing the periodic MTU refresh check.
@@ -1778,14 +1841,34 @@ impl UdpRelay {
     /// currently due; the regular worker path still performs refreshes.
     pub fn forward_outbound_fast(&self, payload: &[u8]) -> Result<RelaySendOutcome> {
         let current_addr = **self.relay_addr.load();
-        self.forward_outbound_to_addr(payload, current_addr)
+        self.forward_outbound_to_addr(payload, current_addr, |_| {})
     }
 
-    fn forward_outbound_to_addr(
+    /// Zero-double-copy outbound fast path: copies `payload` once directly into
+    /// an `OutboundPool` frame slot and runs `fixup` in-place (e.g., TCP MSS
+    /// clamping and IP/TCP/UDP checksum repair) before enqueueing to the sender.
+    pub fn forward_outbound_fast_in_place<F>(
+        &self,
+        payload: &[u8],
+        fixup: F,
+    ) -> Result<RelaySendOutcome>
+    where
+        F: FnOnce(&mut [u8], usize),
+    {
+        let current_addr = **self.relay_addr.load();
+        let max_inner = self.max_inner_packet_len_for_addr(current_addr);
+        self.forward_outbound_to_addr(payload, current_addr, |buf| fixup(buf, max_inner))
+    }
+
+    fn forward_outbound_to_addr<F>(
         &self,
         payload: &[u8],
         current_addr: SocketAddr,
-    ) -> Result<RelaySendOutcome> {
+        fixup: F,
+    ) -> Result<RelaySendOutcome>
+    where
+        F: FnOnce(&mut [u8]),
+    {
         let max_payload = self.max_inner_packet_len_for_addr(current_addr);
 
         if payload.len() > max_payload {
@@ -1857,7 +1940,9 @@ impl UdpRelay {
         unsafe {
             let packet = self.outbound_pool.buffer_mut(buf_idx);
             packet[..SESSION_ID_LEN].copy_from_slice(&self.session_id);
-            packet[SESSION_ID_LEN..total_len].copy_from_slice(payload);
+            let inner = &mut packet[SESSION_ID_LEN..total_len];
+            inner.copy_from_slice(payload);
+            fixup(inner);
         }
 
         let job = OutboundJob {
@@ -1995,7 +2080,7 @@ impl UdpRelay {
                                 );
                             }
                             if len == PONG_FRAME_LEN && from == current_addr {
-                                self.record_current_relay_liveness(Instant::now());
+                                self.record_current_relay_liveness();
 
                                 if self.ping.enabled.load(Ordering::Acquire) {
                                     let client_ts_mono_ms = u64::from_be_bytes([
@@ -2062,15 +2147,23 @@ impl UdpRelay {
                 }
 
                 self.packets_received.fetch_add(1, Ordering::Relaxed);
-                let now = Instant::now();
                 if from == **self.relay_addr.load() {
-                    self.record_current_relay_liveness(now);
+                    self.record_current_relay_liveness();
                 }
 
                 Ok(Some(&frame_buffer[SESSION_ID_LEN..len]))
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(None),
+            // Oversize UDP datagram (Windows WSAEMSGSIZE = 10040): drop cleanly
+            // without sleeping the inbound loop.
+            Err(e) if e.raw_os_error() == Some(10040) => {
+                self.record_receive_rejection(
+                    &self.receive_diagnostics.short_frame,
+                    "oversize_datagram",
+                );
+                Ok(None)
+            }
             Err(e) => {
                 let count = self
                     .receive_diagnostics
@@ -2338,7 +2431,8 @@ impl UdpRelay {
     /// Called periodically from the inbound receiver health check loop.
     /// Updates the health state to Stale or Dead when the relay stops responding.
     pub fn check_health(&self) {
-        let has_ever_received = self.last_receive_time.lock().is_some();
+        let last_rx_ms = self.last_receive_ms.load(Ordering::Relaxed);
+        let has_ever_received = last_rx_ms != 0;
 
         if !has_ever_received {
             let first_outbound = *self.first_outbound_time.lock();
@@ -2374,11 +2468,7 @@ impl UdpRelay {
             return;
         }
 
-        let silence = self
-            .last_receive_time
-            .lock()
-            .map(|t| t.elapsed())
-            .unwrap_or(Duration::ZERO);
+        let silence = Duration::from_millis(now_mono_ms().saturating_sub(last_rx_ms));
 
         let unanswered = self.unanswered_keepalives.load(Ordering::Relaxed);
         let current = self.relay_health();
@@ -2450,7 +2540,9 @@ impl UdpRelay {
         // because packets and route switches can happen while they are read.
         let mut previous = self.support_previous.lock();
         let ping = self.ping.snapshot();
-        let last_reply_age_s = self.last_receive_time.lock().map(|t| t.elapsed().as_secs());
+        let last_rx_ms = self.last_receive_ms.load(Ordering::Relaxed);
+        let last_reply_age_s =
+            (last_rx_ms != 0).then(|| now_mono_ms().saturating_sub(last_rx_ms) / 1000);
         let route_epoch = **self.switch_time.load();
         let current = SupportSample {
             at: Instant::now(),
@@ -2578,7 +2670,7 @@ impl UdpRelay {
             .store(RelayHealthState::NoTrafficYet as u8, Ordering::Relaxed);
         self.unanswered_keepalives.store(0, Ordering::Relaxed);
         self.inject_error_streak.store(0, Ordering::Relaxed);
-        *self.last_receive_time.lock() = None;
+        self.last_receive_ms.store(0, Ordering::Relaxed);
         {
             let mut first = self.first_outbound_time.lock();
             *first = None;
@@ -2624,7 +2716,7 @@ fn getrandom(buf: &mut [u8]) {
     rand::thread_rng().fill_bytes(buf);
 }
 
-fn now_mono_ms() -> u64 {
+pub(crate) fn now_mono_ms() -> u64 {
     #[cfg(windows)]
     unsafe {
         windows::Win32::System::SystemInformation::GetTickCount64()
@@ -2637,6 +2729,22 @@ fn now_mono_ms() -> u64 {
         let start = START.get_or_init(Instant::now);
         start.elapsed().as_millis() as u64
     }
+}
+
+/// Raise a dedicated I/O-bound tunnel thread to ABOVE_NORMAL priority on Windows
+/// so high CPU load from games/browsers doesn't stall packet dispatch or injection.
+pub(crate) fn boost_tunnel_thread_priority(thread_name: &str) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        if let Err(e) = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) {
+            log::debug!("Could not boost thread priority for {thread_name}: {e}");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = thread_name;
 }
 
 #[inline]
@@ -3657,7 +3765,7 @@ mod tests {
         assert_eq!(result, None);
         assert_eq!(relay.relay_health(), RelayHealthState::Healthy);
         assert_eq!(relay.unanswered_keepalives.load(Ordering::Relaxed), 0);
-        assert!(relay.last_receive_time.lock().is_some());
+        assert_ne!(relay.last_receive_ms.load(Ordering::Relaxed), 0);
 
         let snap = relay.ping_snapshot();
         assert_eq!(
@@ -3726,7 +3834,7 @@ mod tests {
             1
         );
         assert_eq!(relay.stats(), (0, 0));
-        assert!(relay.last_receive_time.lock().is_none());
+        assert_eq!(relay.last_receive_ms.load(Ordering::Relaxed), 0);
         let mut data = relay.session_id.to_vec();
         data.extend_from_slice(&[0x45; 20]);
         server.send_to(&data, destination).unwrap();
@@ -3756,7 +3864,7 @@ mod tests {
         let mut buffer = [0u8; 1600];
         let result = relay.receive_inbound(&mut buffer).unwrap();
         assert_eq!(result, None);
-        assert!(relay.last_receive_time.lock().is_none());
+        assert_eq!(relay.last_receive_ms.load(Ordering::Relaxed), 0);
 
         relay.check_health();
         assert_eq!(relay.relay_health(), RelayHealthState::Dead);
@@ -3780,7 +3888,7 @@ mod tests {
         let mut buffer = [0u8; 1600];
         let result = relay.receive_inbound(&mut buffer).unwrap();
         assert_eq!(result, None);
-        assert!(relay.last_receive_time.lock().is_none());
+        assert_eq!(relay.last_receive_ms.load(Ordering::Relaxed), 0);
 
         relay.check_health();
         assert_eq!(relay.relay_health(), RelayHealthState::Dead);
@@ -4056,7 +4164,9 @@ mod tests {
         relay
             .relay_health
             .store(RelayHealthState::Healthy as u8, Ordering::Relaxed);
-        *relay.last_receive_time.lock() = Some(Instant::now());
+        relay
+            .last_receive_ms
+            .store(now_mono_ms().max(1), Ordering::Relaxed);
 
         for _ in 0..INJECT_STALE_STREAK {
             relay.record_inject_outcome(false);
@@ -4073,7 +4183,9 @@ mod tests {
         relay
             .relay_health
             .store(RelayHealthState::Healthy as u8, Ordering::Relaxed);
-        *relay.last_receive_time.lock() = Some(Instant::now());
+        relay
+            .last_receive_ms
+            .store(now_mono_ms().max(1), Ordering::Relaxed);
 
         for _ in 0..INJECT_DEAD_STREAK {
             relay.record_inject_outcome(false);
@@ -4091,7 +4203,9 @@ mod tests {
         relay
             .relay_health
             .store(RelayHealthState::Healthy as u8, Ordering::Relaxed);
-        *relay.last_receive_time.lock() = Some(Instant::now());
+        relay
+            .last_receive_ms
+            .store(now_mono_ms().max(1), Ordering::Relaxed);
 
         // Get within one of the threshold, then succeed — streak resets.
         for _ in 0..(INJECT_STALE_STREAK - 1) {

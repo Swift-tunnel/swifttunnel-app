@@ -257,12 +257,14 @@ mod tests {
 
     #[test]
     fn template_and_recovery_use_the_original_desktop_upgrade_family() {
-        let config: serde_json::Value = serde_json::from_str(include_str!(
-            "../../swifttunnel-desktop/src-tauri/tauri.conf.json"
-        ))
-        .unwrap();
-        let code = config["bundle"]["windows"]["wix"]["upgradeCode"]
-            .as_str()
+        let manifest = include_str!("../../swifttunnel-gui/Cargo.toml");
+        let code = manifest
+            .lines()
+            .find_map(|line| {
+                let trimmed = line.trim();
+                let rest = trimmed.strip_prefix("upgrade_code = \"")?;
+                rest.strip_suffix('"')
+            })
             .unwrap();
         assert_eq!(
             canonical_guid(&format!("{{{code}}}")).unwrap(),
