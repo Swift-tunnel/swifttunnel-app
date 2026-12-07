@@ -70,30 +70,9 @@ struct ApiErrorResponse {
     message: Option<String>,
 }
 
-/// Hosts the desktop API answers on, most preferred first.
-///
-/// More than one because a single hostname is a single point of censorship.
-/// Content filters and national DPI both work the same way: they read the
-/// server name out of the TLS ClientHello, match it against a list, and kill
-/// the handshake. Nothing else about the connection matters, so a request to a
-/// different name over the very same IP goes straight through.
-///
-/// Measured, not assumed. A player on T-Mobile in Denver could complete a TLS
-/// handshake to `cloudflare.com` and not to `swifttunnel.net`, seconds apart,
-/// same machine, both over IPv6, both Cloudflare: DNS resolved, TCP connected,
-/// and the handshake came back `SEC_E_INVALID_TOKEN`. The apex failed exactly
-/// like the `www` name, so this is a match on our domain, not on a prefix.
-///
-/// A second name buys back every user behind that kind of filter until it is
-/// classified too, at which point another name is added here. That is the
-/// normal shape of this problem and there is no permanent version of it: only
-/// Encrypted Client Hello removes the name from the wire, and Windows schannel
-/// cannot do ECH, so it would mean leaving native TLS entirely.
-///
-/// Two rules for anything added here. It must not contain "swifttunnel", or
-/// the same substring match that caught the first name catches it as well. And
-/// it must serve the same origin, because a client that fails over mid-session
-/// has to keep talking to the same database.
+/// Primary desktop API origin(s), most preferred first.
+/// Additional origins can be appended here for DPI failover without changing
+/// callers (see `ACTIVE_API_HOST` below).
 const API_HOSTS: &[&str] = &["https://www.swifttunnel.net"];
 
 /// Compiled in only for a build prepared for the staged Connect ingress.

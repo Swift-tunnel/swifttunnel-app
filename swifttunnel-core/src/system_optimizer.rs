@@ -514,7 +514,6 @@ impl SystemOptimizer {
     }
 
     fn write_persistent_snapshot(path: &Path, snapshot: &PersistentSystemSnapshot) -> Result<()> {
-        use std::io::Write;
         let bytes = serde_json::to_vec_pretty(snapshot)?;
         if bytes.len() > MAX_SYSTEM_SNAPSHOT_BYTES {
             return Err(anyhow::anyhow!(
@@ -525,25 +524,7 @@ impl SystemOptimizer {
             path.parent()
                 .ok_or_else(|| anyhow::anyhow!("Invalid system recovery path"))?,
         )?;
-        let temp = path.with_extension(format!(
-            "{}.{:032x}.tmp",
-            std::process::id(),
-            rand::random::<u128>()
-        ));
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp)?;
-        let result = (|| {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&temp, path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&temp);
-        }
-        result.map_err(Into::into)
+        crate::atomic_file::replace(path, &bytes).map_err(Into::into)
     }
 
     fn persist_snapshot(&mut self) -> Result<()> {
@@ -1513,29 +1494,23 @@ impl SystemOptimizer {
             Self::set_registry_string_checked(key_path, value_name, value_data)?;
         }
 
-        // Set DWORD values separately
-        let dword_keys = [
+        // Set DWORD values separately. `SystemResponsiveness` is intentionally
+        // owned by `optimizations.rs` so the two snapshot journals never race.
+        let dword_keys: &[(&str, &str, u32)] = &[
             (
                 r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games",
                 "Priority",
-                "6",
+                6,
             ),
             (
                 r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile\Tasks\Games",
                 "Clock Rate",
-                "10000",
-            ),
-            (
-                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile",
-                "SystemResponsiveness",
-                "0",
+                10000,
             ),
         ];
 
-        for (key_path, value_name, value_data) in dword_keys.iter() {
-            if let Ok(value) = value_data.parse::<u32>() {
-                Self::set_registry_dword_checked(key_path, value_name, value)?;
-            }
+        for &(key_path, value_name, value) in dword_keys {
+            Self::set_registry_dword_checked(key_path, value_name, value)?;
         }
 
         info!("MMCSS gaming profile applied");
@@ -1546,15 +1521,11 @@ impl SystemOptimizer {
     pub fn enable_game_mode(&self) -> Result<()> {
         info!("Enabling Windows Game Mode");
 
-        let game_mode_keys = [
-            (GAME_MODE_KEY, GAME_MODE_ALLOW_AUTO_VALUE, "1"),
-            (GAME_MODE_KEY, GAME_MODE_ENABLED_VALUE, "1"),
-        ];
-
-        for (key_path, value_name, value_data) in game_mode_keys.iter() {
-            if let Ok(value) = value_data.parse::<u32>() {
-                Self::set_registry_dword_checked(key_path, value_name, value)?;
-            }
+        for &(key_path, value_name, value) in &[
+            (GAME_MODE_KEY, GAME_MODE_ALLOW_AUTO_VALUE, 1u32),
+            (GAME_MODE_KEY, GAME_MODE_ENABLED_VALUE, 1u32),
+        ] {
+            Self::set_registry_dword_checked(key_path, value_name, value)?;
         }
 
         info!("Windows Game Mode enabled");
@@ -1605,26 +1576,22 @@ impl SystemOptimizer {
             ));
         }
 
-        {
-            {
-                if output.success {
-                    info!("System Restore Point created successfully");
-                    Ok(description.to_string())
-                } else {
-                    let stderr = output.stderr.trim();
-                    // Check for common issues
-                    if stderr.contains("frequency") || stderr.contains("24 hours") {
-                        warn!("Restore point not created: Windows limits to one per 24 hours");
-                        // This is not a failure - Windows just throttles restore points
-                        Ok(format!("{} (throttled by Windows)", description))
-                    } else {
-                        warn!("Failed to create restore point: {}", stderr);
-                        Err(anyhow::anyhow!(
-                            "Failed to create restore point: {}",
-                            stderr
-                        ))
-                    }
-                }
+        if output.success {
+            info!("System Restore Point created successfully");
+            Ok(description.to_string())
+        } else {
+            let stderr = output.stderr.trim();
+            // Check for common issues
+            if stderr.contains("frequency") || stderr.contains("24 hours") {
+                warn!("Restore point not created: Windows limits to one per 24 hours");
+                // This is not a failure - Windows just throttles restore points
+                Ok(format!("{} (throttled by Windows)", description))
+            } else {
+                warn!("Failed to create restore point: {}", stderr);
+                Err(anyhow::anyhow!(
+                    "Failed to create restore point: {}",
+                    stderr
+                ))
             }
         }
     }

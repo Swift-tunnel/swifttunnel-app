@@ -1379,8 +1379,6 @@ pub struct VpnConnection {
     /// Owns cleanup from the first DNS attempt, including an unsuccessful
     /// public lookup that entered country-ban routing or later relay fallback.
     bootstrap_dns_cleanup_required: bool,
-    /// Scoped GoodbyeDPI helper for Bypass country bans Roblox traffic.
-    goodbye_dpi_guard: Option<crate::roblox_proxy::goodbyedpi::GoodbyeDpiGuard>,
     country_ban_bypass_failure: Option<String>,
 }
 
@@ -1407,7 +1405,6 @@ impl VpnConnection {
             auth_manager: None,
             process_performance_manager: None,
             bootstrap_dns_cleanup_required: false,
-            goodbye_dpi_guard: None,
             country_ban_bypass_failure: None,
         }
     }
@@ -1665,7 +1662,6 @@ impl VpnConnection {
             log::info!("Network-booted (diskless) PC detected for this session");
         }
         self.process_performance_manager = None;
-        self.goodbye_dpi_guard = None;
         self.country_ban_bypass_failure = None;
 
         // Step 1: Resolve initial relay endpoint from available servers
@@ -1789,45 +1785,9 @@ impl VpnConnection {
             }
         }
 
-        // Never inherit a previous session's answer.
+        // GoodbyeDPI has been removed; country-ban bypass routes Roblox web,
+        // assets, and gameplay directly through the authenticated relay.
         crate::roblox_proxy::hosts::set_dpi_evasion_confirmed(false);
-
-        if enable_country_ban {
-            support.stage("bypass_helper");
-            // GoodbyeDPI decides how much the relay has to carry.
-            //
-            // When it confirms a working mode, Roblox web and asset traffic goes
-            // direct and the relay carries gameplay alone. Assets are the bulk of
-            // the bytes, and funnelling a game's whole asset set through one
-            // relay hop is what made pages take minutes to load.
-            //
-            // When it cannot confirm (common under aggressive DPI like Egypt's,
-            // which is exactly why we relay at all) the relay carries everything,
-            // which is the behaviour that shipped before this split. Failing to
-            // confirm is therefore never a user-facing error: that signal stays
-            // reserved for failures that actually break the relay bypass, such as
-            // the DNS repair above.
-            match crate::roblox_proxy::goodbyedpi::start_for_roblox().await {
-                Ok(Some(guard)) => {
-                    self.goodbye_dpi_guard = Some(guard);
-                    crate::roblox_proxy::hosts::set_dpi_evasion_confirmed(true);
-                    log::info!(
-                        "V3: GoodbyeDPI confirmed a working mode; Roblox web and assets go DIRECT, relay carries gameplay only"
-                    );
-                }
-                Ok(None) => {
-                    log::info!(
-                        "V3: GoodbyeDPI helper unavailable; relay carries Roblox web, assets and gameplay"
-                    );
-                }
-                Err(e) => {
-                    log::warn!(
-                        "V3: GoodbyeDPI could not confirm a working mode; relay carries Roblox web, assets and gameplay: {}",
-                        e
-                    );
-                }
-            }
-        }
 
         let mut active_server_region = config.region.clone();
         let mut active_server_endpoint = config.endpoint.clone();
@@ -2835,76 +2795,7 @@ impl VpnConnection {
                 log::debug!("Auto-routing: Lookup task exiting (channel closed)");
             });
             self.auto_lookup_handle = Some(lookup_handle);
-            let router = Arc::clone(&auto_router);
-            let auth = self.auth_manager.clone();
-            let account_for_telemetry = self.session_account_id.clone();
-            self.route_telemetry_handle = Some(tokio::spawn(async move {
-                let mut timer = tokio::time::interval(Duration::from_secs(15));
-                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut target_location: Option<(std::net::Ipv4Addr, String)> = None;
-                loop {
-                    timer.tick().await;
-                    let Some(ip) = router.measurement_target() else {
-                        continue;
-                    };
-                    // Display refreshes never switch relays or hold game packets.
-                    if router.is_lookup_pending(ip) {
-                        continue;
-                    }
-                    let epoch = router.lookup_session_epoch();
-                    if target_location.as_ref().map(|(target, _)| *target) != Some(ip) {
-                        let known = router.game_route_status().map(|s| s.game_location).filter(
-                            |location| location != "Unknown" && *location != ip.to_string(),
-                        );
-                        let location = match known {
-                            Some(location) => location,
-                            None => match tokio::time::timeout(
-                                Duration::from_secs(2),
-                                crate::geolocation::lookup_game_server_region(ip),
-                            )
-                            .await
-                            {
-                                Ok(crate::geolocation::GameServerRegionLookup::Resolved(
-                                    _,
-                                    location,
-                                )) => location,
-                                _ => ip.to_string(),
-                            },
-                        };
-                        target_location = Some((ip, location));
-                    }
-                    if let Some(game) = super::game_destination::details(ip)
-                        && let Some(location) = game.location
-                    {
-                        target_location = Some((ip, location));
-                    }
-                    let result = tokio::time::timeout(Duration::from_secs(2), async {
-                        let auth = auth.as_ref()?;
-                        let token =
-                            relay_session_access_token(auth, account_for_telemetry.as_deref())
-                                .await
-                                .ok()?;
-                        Some(if super::route_measurements::can_measure(ip) {
-                            super::route_measurements::measure(ip, &token).await
-                        } else {
-                            Vec::new()
-                        })
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    if router.is_current_lookup_session(epoch)
-                        && router.measurement_target() == Some(ip)
-                        && !router.is_lookup_pending(ip)
-                    {
-                        let location = target_location
-                            .as_ref()
-                            .map(|(_, location)| location.clone())
-                            .unwrap_or_else(|| ip.to_string());
-                        router.record_route_status(ip, location, &result.unwrap_or_default());
-                    }
-                }
-            }));
+            self.spawn_route_telemetry_task(Arc::clone(&auto_router));
             log::info!("V3: Auto-routing lookup task spawned");
         }
 
@@ -3537,160 +3428,239 @@ impl VpnConnection {
         }));
 
         if custom_relay_server.is_none() {
-            let mut quota_state = self.state.subscribe();
-            let quota_state_writer = Arc::clone(&self.state);
-            let quota_cleanup = Arc::clone(&self.terminal_cleanup_requested);
-            self.quota_monitor_handle = Some(tokio::spawn(async move {
-                let mut tick = tokio::time::interval(Duration::from_secs(1));
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    tokio::select! {
-                        _ = tick.tick() => {},
-                        changed = quota_state.changed() => { if changed.is_err() { break; } }
-                    }
-                    let connected =
-                        matches!(*quota_state.borrow(), ConnectionState::Connected { .. });
-                    super::quota_notice::set_active(connected);
-                    if !connected {
-                        continue;
-                    }
-                    let (notice, exhausted) = super::quota_notice::tick();
-                    if let Some(notice) = notice {
-                        crate::notification::show_notification(&notice.title, &notice.body);
-                    }
-                    if exhausted {
-                        log::info!("Server-reported free allowance exhausted; stopping relay");
-                        quota_cleanup.store(true, Ordering::SeqCst);
-                        relay_for_quota.stop();
-                        super::quota_notice::set_active(false);
-                        quota_state_writer.send_replace(ConnectionState::Error(
-                            "You've used your free SwiftTunnel time. It refills at your next allowance reset.".into()));
-                        break;
-                    }
-                }
-            }));
-            if let Some(auth_manager) = self.auth_manager.clone() {
-                let relay_for_refresh = relay_for_lease_refresh;
-                let router_for_refresh = self.auto_router.clone();
-                let fallback_region = selected_relay_region.clone();
-                let fallback_addr = relay_addr;
-                let session_id = relay_for_refresh.session_id_hex();
-                let state_for_refresh = Arc::clone(&self.state);
-                let terminal_cleanup_requested = Arc::clone(&self.terminal_cleanup_requested);
-                let refresh_state = self.state.subscribe();
-                let account_for_refresh = self.session_account_id.clone();
-                let player_usage_for_refresh = Arc::clone(&self.player_usage);
-
-                self.relay_lease_refresh_handle = Some(tokio::spawn(
-                    run_relay_renewal_until_terminal(refresh_state, async move {
-                        let client = AuthClient::new().with_relay_usage(player_usage_for_refresh);
-                        let mut delay = RELAY_LEASE_REFRESH_INTERVAL;
-                        let mut last_attempt = tokio::time::Instant::now() - Duration::from_secs(5);
-                        loop {
-                            relay_for_refresh.wait_for_lease_refresh(delay).await;
-                            // The hint is not an authorization. Bound API work even
-                            // if control frames are duplicated or spoofed.
-                            tokio::time::sleep_until(last_attempt + Duration::from_secs(5)).await;
-                            last_attempt = tokio::time::Instant::now();
-
-                            let (region, addr) = router_for_refresh
-                                .as_ref()
-                                .and_then(|router| router.current_relay())
-                                .unwrap_or_else(|| (fallback_region.clone(), fallback_addr));
-
-                            let access_token = {
-                                match relay_session_access_token(
-                                    &auth_manager,
-                                    account_for_refresh.as_deref(),
-                                )
-                                .await
-                                {
-                                    Ok(token) => token,
-                                    Err(error) => {
-                                        if let Some(message) =
-                                            terminal_relay_lease_error_message(&error)
-                                        {
-                                            log::warn!(
-                                                "Relay lease ended because the session is no longer authorized: {error}"
-                                            );
-                                            terminal_cleanup_requested
-                                                .store(true, Ordering::SeqCst);
-                                            relay_for_refresh.stop();
-                                            let _ = state_for_refresh
-                                                .send_replace(ConnectionState::Error(message));
-                                            break;
-                                        }
-                                        log::warn!(
-                                            "Relay lease refresh could not obtain access token: {error}"
-                                        );
-                                        delay = relay_lease_retry_delay(&error);
-                                        continue;
-                                    }
-                                }
-                            };
-
-                            match client
-                                .get_relay_ticket(&access_token, &region, &session_id)
-                                .await
-                            {
-                                Ok(ticket) => {
-                                    record_free_tier_quota(&ticket);
-                                    match relay_for_refresh
-                                        .authenticate_addr_with_ticket(&ticket.token, addr)
-                                        .await
-                                    {
-                                        Ok(Some(status)) if status.is_authenticated() => {
-                                            log::debug!(
-                                                "Renewed relay lease for {region} at {addr}"
-                                            );
-                                            delay = RELAY_LEASE_REFRESH_INTERVAL;
-                                        }
-                                        Ok(Some(status)) => {
-                                            log::warn!(
-                                                "Relay lease renewal was rejected by {addr}: {}",
-                                                status.as_str()
-                                            );
-                                            delay = RELAY_LEASE_RETRY_INTERVAL;
-                                        }
-                                        Ok(None) => {
-                                            log::warn!("Relay lease renewal timed out for {addr}");
-                                            delay = RELAY_LEASE_RETRY_INTERVAL;
-                                        }
-                                        Err(error) => {
-                                            log::warn!(
-                                                "Relay lease re-authentication failed for {addr}: {error}"
-                                            );
-                                            delay = RELAY_LEASE_RETRY_INTERVAL;
-                                        }
-                                    }
-                                }
-                                Err(error) => {
-                                    if let Some(message) =
-                                        terminal_relay_lease_error_message(&error)
-                                    {
-                                        log::warn!(
-                                            "Relay lease ended because the server rejected the session: {error}"
-                                        );
-                                        terminal_cleanup_requested.store(true, Ordering::SeqCst);
-                                        relay_for_refresh.stop();
-                                        let _ = state_for_refresh
-                                            .send_replace(ConnectionState::Error(message));
-                                        break;
-                                    }
-                                    log::warn!("Relay lease refresh failed for {region}: {error}");
-                                    delay = relay_lease_retry_delay(&error);
-                                }
-                            }
-                        }
-                    }),
-                ));
-            } else {
-                log::warn!("Relay lease refresh unavailable because no auth manager is attached");
-            }
+            self.spawn_quota_monitor_task(relay_for_quota);
+            self.spawn_relay_lease_refresh_task(
+                relay_for_lease_refresh,
+                selected_relay_region.clone(),
+                relay_addr,
+            );
         }
 
         log::info!("V3 split tunnel configured - game traffic relayed via UDP");
         Ok((running, relay_auth_mode, selected_relay_region, relay_addr))
+    }
+
+    fn spawn_route_telemetry_task(&mut self, router: Arc<super::auto_routing::AutoRouter>) {
+        let auth = self.auth_manager.clone();
+        let account_for_telemetry = self.session_account_id.clone();
+        self.route_telemetry_handle = Some(tokio::spawn(async move {
+            let mut timer = tokio::time::interval(Duration::from_secs(15));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut target_location: Option<(std::net::Ipv4Addr, String)> = None;
+            loop {
+                timer.tick().await;
+                let Some(ip) = router.measurement_target() else {
+                    continue;
+                };
+                // Display refreshes never switch relays or hold game packets.
+                if router.is_lookup_pending(ip) {
+                    continue;
+                }
+                let epoch = router.lookup_session_epoch();
+                if target_location.as_ref().map(|(target, _)| *target) != Some(ip) {
+                    let known = router
+                        .game_route_status()
+                        .map(|s| s.game_location)
+                        .filter(|location| location != "Unknown" && *location != ip.to_string());
+                    let location = match known {
+                        Some(location) => location,
+                        None => match tokio::time::timeout(
+                            Duration::from_secs(2),
+                            crate::geolocation::lookup_game_server_region(ip),
+                        )
+                        .await
+                        {
+                            Ok(crate::geolocation::GameServerRegionLookup::Resolved(
+                                _,
+                                location,
+                            )) => location,
+                            _ => ip.to_string(),
+                        },
+                    };
+                    target_location = Some((ip, location));
+                }
+                if let Some(game) = super::game_destination::details(ip)
+                    && let Some(location) = game.location
+                {
+                    target_location = Some((ip, location));
+                }
+                let result = tokio::time::timeout(Duration::from_secs(2), async {
+                    let auth = auth.as_ref()?;
+                    let token = relay_session_access_token(auth, account_for_telemetry.as_deref())
+                        .await
+                        .ok()?;
+                    Some(if super::route_measurements::can_measure(ip) {
+                        super::route_measurements::measure(ip, &token).await
+                    } else {
+                        Vec::new()
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
+                if router.is_current_lookup_session(epoch)
+                    && router.measurement_target() == Some(ip)
+                    && !router.is_lookup_pending(ip)
+                {
+                    let location = target_location
+                        .as_ref()
+                        .map(|(_, location)| location.clone())
+                        .unwrap_or_else(|| ip.to_string());
+                    router.record_route_status(ip, location, &result.unwrap_or_default());
+                }
+            }
+        }));
+    }
+
+    fn spawn_quota_monitor_task(&mut self, relay_for_quota: Arc<super::udp_relay::UdpRelay>) {
+        let mut quota_state = self.state.subscribe();
+        let quota_state_writer = Arc::clone(&self.state);
+        let quota_cleanup = Arc::clone(&self.terminal_cleanup_requested);
+        self.quota_monitor_handle = Some(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {},
+                    changed = quota_state.changed() => { if changed.is_err() { break; } }
+                }
+                let connected = matches!(*quota_state.borrow(), ConnectionState::Connected { .. });
+                super::quota_notice::set_active(connected);
+                if !connected {
+                    continue;
+                }
+                let (notice, exhausted) = super::quota_notice::tick();
+                if let Some(notice) = notice {
+                    crate::notification::show_notification(&notice.title, &notice.body);
+                }
+                if exhausted {
+                    log::info!("Server-reported free allowance exhausted; stopping relay");
+                    quota_cleanup.store(true, Ordering::SeqCst);
+                    relay_for_quota.stop();
+                    super::quota_notice::set_active(false);
+                    quota_state_writer.send_replace(ConnectionState::Error(
+                        "You've used your free SwiftTunnel time. It refills at your next allowance reset.".into()));
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn spawn_relay_lease_refresh_task(
+        &mut self,
+        relay_for_refresh: Arc<super::udp_relay::UdpRelay>,
+        fallback_region: String,
+        fallback_addr: SocketAddr,
+    ) {
+        let Some(auth_manager) = self.auth_manager.clone() else {
+            log::warn!("Relay lease refresh unavailable because no auth manager is attached");
+            return;
+        };
+        let router_for_refresh = self.auto_router.clone();
+        let session_id = relay_for_refresh.session_id_hex();
+        let state_for_refresh = Arc::clone(&self.state);
+        let terminal_cleanup_requested = Arc::clone(&self.terminal_cleanup_requested);
+        let refresh_state = self.state.subscribe();
+        let account_for_refresh = self.session_account_id.clone();
+        let player_usage_for_refresh = Arc::clone(&self.player_usage);
+
+        self.relay_lease_refresh_handle = Some(tokio::spawn(run_relay_renewal_until_terminal(
+            refresh_state,
+            async move {
+                let client = AuthClient::new().with_relay_usage(player_usage_for_refresh);
+                let mut delay = RELAY_LEASE_REFRESH_INTERVAL;
+                let mut last_attempt: Option<tokio::time::Instant> = None;
+                loop {
+                    relay_for_refresh.wait_for_lease_refresh(delay).await;
+                    // The hint is not an authorization. Bound API work even
+                    // if control frames are duplicated or spoofed.
+                    if let Some(prev) = last_attempt {
+                        tokio::time::sleep_until(prev + Duration::from_secs(5)).await;
+                    }
+                    last_attempt = Some(tokio::time::Instant::now());
+
+                    let (region, addr) = router_for_refresh
+                        .as_ref()
+                        .and_then(|router| router.current_relay())
+                        .unwrap_or_else(|| (fallback_region.clone(), fallback_addr));
+
+                    let access_token = match relay_session_access_token(
+                        &auth_manager,
+                        account_for_refresh.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(token) => token,
+                        Err(error) => {
+                            if let Some(message) = terminal_relay_lease_error_message(&error) {
+                                log::warn!(
+                                    "Relay lease ended because the session is no longer authorized: {error}"
+                                );
+                                terminal_cleanup_requested.store(true, Ordering::SeqCst);
+                                relay_for_refresh.stop();
+                                let _ =
+                                    state_for_refresh.send_replace(ConnectionState::Error(message));
+                                break;
+                            }
+                            log::warn!(
+                                "Relay lease refresh could not obtain access token: {error}"
+                            );
+                            delay = relay_lease_retry_delay(&error);
+                            continue;
+                        }
+                    };
+
+                    match client
+                        .get_relay_ticket(&access_token, &region, &session_id)
+                        .await
+                    {
+                        Ok(ticket) => {
+                            record_free_tier_quota(&ticket);
+                            match relay_for_refresh
+                                .authenticate_addr_with_ticket(&ticket.token, addr)
+                                .await
+                            {
+                                Ok(Some(status)) if status.is_authenticated() => {
+                                    log::debug!("Renewed relay lease for {region} at {addr}");
+                                    delay = RELAY_LEASE_REFRESH_INTERVAL;
+                                }
+                                Ok(Some(status)) => {
+                                    log::warn!(
+                                        "Relay lease renewal was rejected by {addr}: {}",
+                                        status.as_str()
+                                    );
+                                    delay = RELAY_LEASE_RETRY_INTERVAL;
+                                }
+                                Ok(None) => {
+                                    log::warn!("Relay lease renewal timed out for {addr}");
+                                    delay = RELAY_LEASE_RETRY_INTERVAL;
+                                }
+                                Err(error) => {
+                                    log::warn!(
+                                        "Relay lease re-authentication failed for {addr}: {error}"
+                                    );
+                                    delay = RELAY_LEASE_RETRY_INTERVAL;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            if let Some(message) = terminal_relay_lease_error_message(&error) {
+                                log::warn!(
+                                    "Relay lease ended because the server rejected the session: {error}"
+                                );
+                                terminal_cleanup_requested.store(true, Ordering::SeqCst);
+                                relay_for_refresh.stop();
+                                let _ =
+                                    state_for_refresh.send_replace(ConnectionState::Error(message));
+                                break;
+                            }
+                            log::warn!("Relay lease refresh failed for {region}: {error}");
+                            delay = relay_lease_retry_delay(&error);
+                        }
+                    }
+                }
+            },
+        )));
     }
 
     /// Consume a terminal cleanup request raised by the relay lease task.
@@ -3832,10 +3802,6 @@ impl VpnConnection {
 
         // Cleanup WFP block filters
         super::wfp_block::cleanup();
-
-        if let Some(mut guard) = self.goodbye_dpi_guard.take() {
-            guard.stop();
-        }
 
         if self.bootstrap_dns_cleanup_required {
             match crate::roblox_proxy::hosts::remove_overrides_async().await {
@@ -4082,10 +4048,6 @@ impl Drop for VpnConnection {
         }
 
         super::wfp_block::cleanup();
-
-        if let Some(mut guard) = self.goodbye_dpi_guard.take() {
-            guard.stop();
-        }
 
         if self.bootstrap_dns_cleanup_required
             && let Err(e) = crate::roblox_proxy::hosts::remove_overrides()

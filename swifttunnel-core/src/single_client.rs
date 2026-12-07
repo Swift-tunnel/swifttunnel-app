@@ -12,8 +12,13 @@ mod imp {
     use windows::core::{PCWSTR, w};
 
     static PROCESS_RESERVED: AtomicBool = AtomicBool::new(false);
+    static HELD_RESERVATIONS: parking_lot::Mutex<Option<Vec<Reservation>>> =
+        parking_lot::Mutex::new(None);
 
     struct Reservation(HANDLE);
+    // SAFETY: Win32 mutex HANDLEs are process-wide kernel object handles safe
+    // to hold and close from any thread.
+    unsafe impl Send for Reservation {}
 
     impl Drop for Reservation {
         fn drop(&mut self) {
@@ -54,8 +59,8 @@ mod imp {
             w!("SwiftTunnelSingleClient"),
         ) {
             Ok(Some(reservations)) => {
-                // Both handles live until process exit, including network cleanup.
-                std::mem::forget(reservations);
+                // Keep handles alive until explicit release() or process exit.
+                *HELD_RESERVATIONS.lock() = Some(reservations);
                 PROCESS_RESERVED.store(true, Ordering::Release);
                 true
             }
@@ -78,6 +83,104 @@ mod imp {
                     );
                 }
                 false
+            }
+        }
+    }
+
+    /// Release the single-client lock before spawning a replacement elevated
+    /// instance so the child process does not immediately exit.
+    pub fn release() {
+        let _ = HELD_RESERVATIONS.lock().take();
+        PROCESS_RESERVED.store(false, Ordering::Release);
+    }
+
+    /// Relaunch the current executable elevated via Windows UAC (`runas`).
+    /// Releases the single-client mutex first; if UAC is cancelled or fails,
+    /// re-acquires the lock so the current window remains protected.
+    pub fn relaunch_as_admin() -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Failed to locate SwiftTunnel executable: {e}"))?;
+        let exe_wide: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+        let verb_wide: Vec<u16> = "runas\0".encode_utf16().collect();
+
+        let was_reserved = PROCESS_RESERVED.load(Ordering::Acquire);
+        if was_reserved {
+            release();
+        }
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb_wide.as_ptr()),
+                PCWSTR(exe_wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (result.0 as isize) <= 32 {
+            if was_reserved {
+                let _ = acquire();
+            }
+            return Err("Administrator elevation was cancelled or blocked by Windows.".into());
+        }
+        Ok(())
+    }
+
+    /// Apply the embedded executable icon (resource ID 1) to our top-level window
+    /// (`WM_SETICON` for both taskbar/Alt-Tab and titlebar).
+    pub fn apply_embedded_icon_to_window(window_title: &str) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, SendMessageW,
+            WM_SETICON,
+        };
+
+        let title_wide: Vec<u16> = window_title.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            let Ok(hwnd) = FindWindowW(None, PCWSTR(title_wide.as_ptr())) else {
+                return;
+            };
+            if hwnd.0.is_null() {
+                return;
+            }
+            let Ok(hinstance) = GetModuleHandleW(None) else {
+                return;
+            };
+            let res_id = PCWSTR(1usize as *const u16);
+            if let Ok(big_icon) = LoadImageW(
+                Some(hinstance.into()),
+                res_id,
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTSIZE | LR_SHARED,
+            ) {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(big_icon.0 as isize)),
+                );
+            }
+            if let Ok(small_icon) = LoadImageW(
+                Some(hinstance.into()),
+                res_id,
+                IMAGE_ICON,
+                16,
+                16,
+                LR_SHARED,
+            ) {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(small_icon.0 as isize)),
+                );
             }
         }
     }
@@ -252,12 +355,25 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{acquire, reserve_cleanup};
+pub use imp::{
+    acquire, apply_embedded_icon_to_window, relaunch_as_admin, release, reserve_cleanup,
+};
 
 #[cfg(not(windows))]
 pub fn acquire() -> bool {
     true
 }
+
+#[cfg(not(windows))]
+pub fn release() {}
+
+#[cfg(not(windows))]
+pub fn relaunch_as_admin() -> Result<(), String> {
+    Err("Administrator elevation is only supported on Windows.".into())
+}
+
+#[cfg(not(windows))]
+pub fn apply_embedded_icon_to_window(_window_title: &str) {}
 
 #[cfg(not(windows))]
 pub fn reserve_cleanup() -> Result<(), String> {

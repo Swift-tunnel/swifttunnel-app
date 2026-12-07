@@ -24,7 +24,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=icon.rc");
-    println!("cargo:rerun-if-changed=../swifttunnel-desktop/src-tauri/icons/icon.ico");
+    println!("cargo:rerun-if-changed=../swifttunnel-gui/icons/icon.ico");
     println!("cargo:rerun-if-env-changed=SWIFTTUNNEL_SETUP_MSI");
 
     // The filename the payload is written under before msiexec runs. Windows

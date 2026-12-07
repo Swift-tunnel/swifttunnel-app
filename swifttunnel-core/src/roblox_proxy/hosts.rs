@@ -966,8 +966,7 @@ fn write_overrides(overrides: &[HostOverride]) -> Result<(), String> {
     }
     out.push_str(&block);
 
-    fs::write(&path, &out)
-        .map_err(|e| format!("Failed to write hosts file '{}': {e}", path.display()))?;
+    write_hosts_safely(&path, &out)?;
 
     info!(
         "Applied {} Roblox bootstrap DNS override(s) to hosts file at {}",
@@ -1003,11 +1002,31 @@ fn remove_overrides_at(path: &std::path::Path) -> Result<bool, String> {
     let clean = remove_marker_block(&content)?;
 
     if clean != content {
-        fs::write(&path, &clean)
-            .map_err(|e| format!("Failed to write hosts file '{}': {e}", path.display()))?;
+        write_hosts_safely(path, &clean)?;
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Write `hosts` atomically via temp-file + rename so a crash mid-write never
+/// truncates the live file. Falls back to direct write only if an external
+/// scanner holds `hosts` without delete-sharing on Windows.
+fn write_hosts_safely(path: &std::path::Path, content: &str) -> Result<(), String> {
+    match crate::atomic_file::replace(path, content.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            warn!(
+                "Atomic hosts replace blocked ({error}); falling back to direct write at '{}'",
+                path.display()
+            );
+            fs::write(path, content)
+                .map_err(|e| format!("Failed to write hosts file '{}': {e}", path.display()))
+        }
+        Err(error) => Err(format!(
+            "Failed to write hosts file '{}': {error}",
+            path.display()
+        )),
+    }
 }
 
 fn active_bootstrap_ips() -> &'static RwLock<HashSet<Ipv4Addr>> {

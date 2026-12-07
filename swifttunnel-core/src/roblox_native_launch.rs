@@ -188,6 +188,214 @@ pub fn running_client() -> Result<Option<RobloxClient>, String> {
     }
 }
 
+/// Scoped Mimalloc 2 MiB Hardware Large Page env vars for `RobloxPlayerBeta.exe`.
+///
+/// CRITICAL SCOPING RULE: NEVER write these globally to `HKCU\Environment` or
+/// `HKLM` — Windows 11 shell/WinUI/WebView2/Electron processes also link
+/// Mimalloc and would each lock ~2.1 GiB of huge pages. Pass them strictly in
+/// the child process environment block of `RobloxPlayerBeta.exe`, and only on
+/// systems with >= 16 GiB RAM where the user holds `SeLockMemoryPrivilege`.
+pub const MIMALLOC_ROBLOX_LARGE_PAGE_ENV: &[(&str, &str)] = &[
+    ("MIMALLOC_ALLOW_LARGE_OS_PAGES", "1"),
+    ("MIMALLOC_RESERVE_HUGE_OS_PAGES", "1"),
+    ("MIMALLOC_ARENA_EAGER_COMMIT", "1"),
+    ("MIMALLOC_PURGE_DECOMMITS", "0"),
+    ("MIMALLOC_PURGE_DELAY", "-1"),
+];
+
+/// Minimum physical RAM (16 GiB) required before scoping 2 MiB Large Pages to
+/// Roblox (~3.5-3.8 GiB private commit).
+const MIN_LARGE_PAGE_RAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+/// Returns true if the host has at least 16 GiB of physical RAM.
+pub fn system_has_large_page_ram_headroom() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        let mut status = MEMORYSTATUSEX {
+            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            ..Default::default()
+        };
+        (unsafe { GlobalMemoryStatusEx(&mut status).is_ok() })
+            && status.ullTotalPhys >= MIN_LARGE_PAGE_RAM_BYTES
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Returns true if the current process token holds `SeLockMemoryPrivilege`
+/// (meaning child `RobloxPlayerBeta.exe` launches can allocate 2 MiB large
+/// pages without elevation).
+pub fn process_has_lock_memory_privilege() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, LUID};
+        use windows::Win32::Security::{
+            GetTokenInformation, LookupPrivilegeValueW, TOKEN_PRIVILEGES, TOKEN_QUERY,
+            TokenPrivileges,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        use windows::core::w;
+
+        let mut target_luid = LUID::default();
+        if unsafe { LookupPrivilegeValueW(None, w!("SeLockMemoryPrivilege"), &mut target_luid) }
+            .is_err()
+        {
+            return false;
+        }
+
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err() {
+            return false;
+        }
+
+        let mut needed: u32 = 0;
+        let _ = unsafe { GetTokenInformation(token, TokenPrivileges, None, 0, &mut needed) };
+        if needed == 0 || needed > 64 * 1024 {
+            unsafe {
+                let _ = CloseHandle(token);
+            }
+            return false;
+        }
+
+        let mut buf = vec![0u8; needed as usize];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenPrivileges,
+                Some(buf.as_mut_ptr().cast()),
+                needed,
+                &mut needed,
+            )
+            .is_ok()
+        };
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        if !ok {
+            return false;
+        }
+
+        let header = unsafe { &*(buf.as_ptr() as *const TOKEN_PRIVILEGES) };
+        let count = header.PrivilegeCount as usize;
+        let max_fit = (buf
+            .len()
+            .saturating_sub(std::mem::offset_of!(TOKEN_PRIVILEGES, Privileges)))
+            / std::mem::size_of::<windows::Win32::Security::LUID_AND_ATTRIBUTES>();
+        let entries =
+            unsafe { std::slice::from_raw_parts(header.Privileges.as_ptr(), count.min(max_fit)) };
+        entries.iter().any(|entry| {
+            entry.Luid.LowPart == target_luid.LowPart && entry.Luid.HighPart == target_luid.HighPart
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// One-time admin helper that grants `SeLockMemoryPrivilege` ("Lock pages in
+/// memory") to the current Windows user SID via `LsaAddAccountRights` so
+/// non-elevated Roblox launches can use 2 MiB hardware large pages after the
+/// next sign-in or reboot.
+pub fn grant_lock_memory_privilege_for_current_user() -> Result<(), String> {
+    if !system_has_large_page_ram_headroom() {
+        return Err("Roblox 2 MiB Large Pages requires at least 16 GB of system RAM.".into());
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
+        use windows::Win32::Security::Authentication::Identity::{
+            LSA_HANDLE, LSA_OBJECT_ATTRIBUTES, LSA_UNICODE_STRING, LsaAddAccountRights, LsaClose,
+            LsaOpenPolicy,
+        };
+        use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+        const POLICY_CREATE_ACCOUNT: u32 = 0x0000_0010;
+        const POLICY_LOOKUP_NAMES: u32 = 0x0000_0800;
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        let mut token = HANDLE::default();
+        unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+            .map_err(|e| format!("Failed to open current user token: {e}"))?;
+
+        let mut needed: u32 = 0;
+        let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+        if needed == 0 || needed > 64 * 1024 {
+            unsafe {
+                let _ = CloseHandle(token);
+            }
+            return Err("Could not query current user SID length.".into());
+        }
+        let mut user_buf = vec![0u8; needed as usize];
+        let query_res = unsafe {
+            GetTokenInformation(
+                token,
+                TokenUser,
+                Some(user_buf.as_mut_ptr().cast()),
+                needed,
+                &mut needed,
+            )
+        };
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        query_res.map_err(|e| format!("Failed to read current user SID: {e}"))?;
+
+        let token_user = unsafe { &*(user_buf.as_ptr() as *const TOKEN_USER) };
+        let user_sid = token_user.User.Sid;
+
+        let attrs = LSA_OBJECT_ATTRIBUTES::default();
+        let mut policy = LSA_HANDLE::default();
+        let open_status = unsafe {
+            LsaOpenPolicy(
+                None,
+                &attrs,
+                (POLICY_CREATE_ACCOUNT | POLICY_LOOKUP_NAMES) as u32,
+                &mut policy,
+            )
+        };
+        if open_status.0 != 0 {
+            return Err(format!(
+                "LsaOpenPolicy failed (NTSTATUS 0x{:08X}). Run SwiftTunnel as administrator.",
+                open_status.0 as u32
+            ));
+        }
+
+        let mut right_wide: Vec<u16> = "SeLockMemoryPrivilege".encode_utf16().collect();
+        let right_bytes = (right_wide.len() * 2) as u16;
+        let right_str = LSA_UNICODE_STRING {
+            Length: right_bytes,
+            MaximumLength: right_bytes,
+            Buffer: windows::core::PWSTR(right_wide.as_mut_ptr()),
+        };
+
+        let add_status = unsafe { LsaAddAccountRights(policy, user_sid, &[right_str]) };
+        unsafe {
+            let _ = LsaClose(policy);
+        }
+        if add_status.0 != 0 {
+            return Err(format!(
+                "LsaAddAccountRights(SeLockMemoryPrivilege) failed (NTSTATUS 0x{:08X}).",
+                add_status.0 as u32
+            ));
+        }
+        log::info!(
+            "Granted SeLockMemoryPrivilege to current user SID for scoped Roblox 2 MiB Large Pages (takes effect after sign-out or reboot)"
+        );
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("SeLockMemoryPrivilege is only available on Windows.".into())
+    }
+}
+
+fn should_attach_roblox_large_pages() -> bool {
+    system_has_large_page_ram_headroom() && process_has_lock_memory_privilege()
+}
+
 fn player_command(player: &Path) -> Result<Command, String> {
     if player
         .file_name()
@@ -203,6 +411,14 @@ fn player_command(player: &Path) -> Result<Command, String> {
     }
     let mut command = Command::new(player);
     command.current_dir(player.parent().ok_or("Invalid Roblox installation.")?);
+    if should_attach_roblox_large_pages() {
+        for &(key, val) in MIMALLOC_ROBLOX_LARGE_PAGE_ENV {
+            command.env(key, val);
+        }
+        log::info!(
+            "Scoped Roblox Mimalloc 2 MiB Large Pages env block attached to RobloxPlayerBeta.exe launch"
+        );
+    }
     Ok(command)
 }
 

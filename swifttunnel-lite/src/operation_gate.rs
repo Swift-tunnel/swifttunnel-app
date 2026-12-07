@@ -4,39 +4,77 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
-pub struct OperationGate(Arc<AtomicBool>);
+struct GateState {
+    busy: AtomicBool,
+    closing: AtomicBool,
+}
+
+#[derive(Default)]
+pub struct OperationGate(Arc<GateState>);
 
 impl OperationGate {
     pub fn is_busy(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.busy.load(Ordering::Acquire)
     }
 
     pub fn try_enter(&self) -> Option<OperationGuard> {
+        if self.0.closing.load(Ordering::Acquire) {
+            return None;
+        }
         self.0
+            .busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| OperationGuard(Arc::clone(&self.0)))
+            .ok()?;
+        // Re-check after acquiring: shutdown may have closed admission between
+        // the check above and the compare_exchange.
+        if self.0.closing.load(Ordering::Acquire) {
+            self.0.busy.store(false, Ordering::Release);
+            return None;
+        }
+        Some(OperationGuard(Arc::clone(&self.0)))
     }
 
-    /// Exit cleanup runs on its own thread and must wait for installation or
-    /// driver repair to finish. Never call this from the window message loop.
-    pub fn enter_for_shutdown(&self) -> OperationGuard {
+    pub fn close_admission(&self) {
+        self.0.closing.store(true, Ordering::Release);
+    }
+
+    /// Exit cleanup runs on its own thread and waits up to `limit` for any
+    /// in-flight installation or driver repair to finish while refusing new
+    /// work. Returns `None` if an underlying native call stalled past `limit`,
+    /// keeping admission closed so shutdown cannot hang forever.
+    pub fn enter_for_shutdown_within(&self, limit: Duration) -> Option<OperationGuard> {
+        self.close_admission();
+        let deadline = Instant::now() + limit;
         loop {
-            if let Some(guard) = self.try_enter() {
-                return guard;
+            if self
+                .0
+                .busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(OperationGuard(Arc::clone(&self.0)));
             }
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(25));
         }
+    }
+
+    /// Wait up to the default 15-second shutdown drain budget.
+    pub fn enter_for_shutdown(&self) -> Option<OperationGuard> {
+        self.enter_for_shutdown_within(Duration::from_secs(15))
     }
 }
 
-pub struct OperationGuard(Arc<AtomicBool>);
+pub struct OperationGuard(Arc<GateState>);
 
 impl Drop for OperationGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.busy.store(false, Ordering::Release);
     }
 }
 
@@ -67,7 +105,7 @@ mod tests {
         let worker_gate = gate.clone();
         let worker = std::thread::spawn(move || {
             ready.send(()).unwrap();
-            let _exit = worker_gate.enter_for_shutdown();
+            let _exit = worker_gate.enter_for_shutdown().unwrap();
             done.send(()).unwrap();
         });
         waiting.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -78,6 +116,23 @@ mod tests {
         assert!(before.is_err());
         assert!(after.is_ok());
         assert!(!gate.is_busy());
+    }
+
+    #[test]
+    fn shutdown_times_out_when_work_stalls_and_keeps_admission_closed() {
+        let gate = OperationGate::default();
+        let stalled = gate.try_enter().unwrap();
+        assert!(
+            gate.enter_for_shutdown_within(Duration::from_millis(50))
+                .is_none()
+        );
+        assert!(gate.try_enter().is_none());
+        drop(stalled);
+        assert!(gate.try_enter().is_none());
+        assert!(
+            gate.enter_for_shutdown_within(Duration::from_secs(1))
+                .is_some()
+        );
     }
 
     #[tokio::test]

@@ -38,8 +38,10 @@ const TCPIP_QOS_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\QoS";
 const TCPIP_PARAMETERS_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters";
 const REG_VALUE_DO_NOT_USE_NLA: &str = "Do not use NLA";
 const REG_VALUE_DISABLE_USER_TOS_SETTING: &str = "DisableUserTOSSetting";
+#[cfg(not(windows))]
 const ADAPTER_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+#[cfg(any(not(windows), test))]
 fn parse_adapter_guids(output: crate::BoundedCommandOutput) -> Result<Vec<String>> {
     if output.timed_out {
         return Err(anyhow::anyhow!("Adapter enumeration timed out"));
@@ -123,7 +125,6 @@ fn read_network_snapshot(path: &Path) -> Result<PersistentSnapshot> {
 }
 
 fn save_network_snapshot(path: &Path, snapshot: &PersistentSnapshot) -> Result<()> {
-    use std::io::Write;
     // Do not replace a damaged recovery record with freshly captured settings.
     read_network_snapshot(path)?;
     if snapshot.is_empty() {
@@ -143,39 +144,7 @@ fn save_network_snapshot(path: &Path, snapshot: &PersistentSnapshot) -> Result<(
         .parent()
         .ok_or_else(|| anyhow::anyhow!("No snapshot directory"))?;
     std::fs::create_dir_all(parent)?;
-    let staged = parent.join(format!(".network-{:032x}.tmp", rand::random::<u128>()));
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&staged)?;
-    let result: Result<()> = (|| {
-        file.write_all(&payload)?;
-        file.sync_all()?;
-        drop(file);
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            use windows::Win32::Storage::FileSystem::{
-                MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
-            };
-            let from: Vec<u16> = staged.as_os_str().encode_wide().chain(Some(0)).collect();
-            let to: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            unsafe {
-                MoveFileExW(
-                    windows::core::PCWSTR(from.as_ptr()),
-                    windows::core::PCWSTR(to.as_ptr()),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            }?;
-        }
-        #[cfg(not(windows))]
-        std::fs::rename(&staged, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&staged);
-    }
-    result
+    crate::atomic_file::replace(path, &payload).map_err(Into::into)
 }
 
 fn change_with_network_snapshot<T>(
@@ -449,6 +418,33 @@ impl NetworkBooster {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn list_adapter_guids(&self) -> Result<Vec<String>> {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
+        let interfaces = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(
+            r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces",
+            KEY_READ | KEY_WOW64_64KEY,
+        )?;
+        let mut guids = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for name in interfaces.enum_keys().flatten() {
+            let trimmed = name.trim();
+            let raw = trimmed
+                .strip_prefix('{')
+                .and_then(|inner| inner.strip_suffix('}'))
+                .unwrap_or(trimmed);
+            if let Some(normalized) =
+                crate::utils::normalize_guid_ascii_lowercase(raw).filter(|_| raw.len() == 36)
+                && seen.insert(normalized)
+            {
+                guids.push(trimmed.to_string());
+            }
+        }
+        Ok(guids)
+    }
+
+    #[cfg(not(windows))]
     pub(crate) fn list_adapter_guids(&self) -> Result<Vec<String>> {
         parse_adapter_guids(crate::run_hidden_command_with_timeout(
             "powershell",
@@ -503,7 +499,6 @@ impl NetworkBooster {
                         guid
                     );
                     Self::query_registry_dword(&key_path, REG_VALUE_TCP_ACK_FREQUENCY) == Some(1)
-                        && Self::query_registry_dword(&key_path, REG_VALUE_TCP_NO_DELAY) == Some(1)
                 });
         }
 
@@ -511,11 +506,7 @@ impl NetworkBooster {
             effective.disable_network_throttling = Self::query_registry_dword(
                 NETWORK_SYSTEM_PROFILE_KEY,
                 REG_VALUE_NETWORK_THROTTLING_INDEX,
-            ) == Some(u32::MAX)
-                && Self::query_registry_dword(
-                    NETWORK_SYSTEM_PROFILE_KEY,
-                    REG_VALUE_SYSTEM_RESPONSIVENESS,
-                ) == Some(0);
+            ) == Some(u32::MAX);
         }
 
         effective.normalize_legacy_master_boost();
@@ -735,9 +726,11 @@ impl NetworkBooster {
                 self.nagle_registry_snapshot.insert(guid, snapshot);
             }
 
+            // Note: Only `TcpAckFrequency` is read by Windows TCP/IP under
+            // `Tcpip\Parameters\Interfaces\{GUID}`. (`TCPNoDelay` is an MSMQ
+            // key and is no longer written; legacy snapshots still restore it.)
             self.with_saved_snapshot(|| {
-                Self::set_registry_dword(&key_path, REG_VALUE_TCP_ACK_FREQUENCY, 1)?;
-                Self::set_registry_dword(&key_path, REG_VALUE_TCP_NO_DELAY, 1)
+                Self::set_registry_dword(&key_path, REG_VALUE_TCP_ACK_FREQUENCY, 1)
             })?;
         }
         info!("Nagle's algorithm disabled on all adapters");
@@ -810,16 +803,14 @@ impl NetworkBooster {
             });
         }
 
+        // Leave `SystemResponsiveness` to `optimizations.rs` so separate
+        // rollback snapshots cannot clobber each other; legacy snapshots that
+        // captured `system_responsiveness` are still restored in `restore_network_throttling`.
         self.with_saved_snapshot(|| {
             Self::set_registry_dword(
                 NETWORK_SYSTEM_PROFILE_KEY,
                 REG_VALUE_NETWORK_THROTTLING_INDEX,
                 u32::MAX, // 0xFFFFFFFF
-            )?;
-            Self::set_registry_dword(
-                NETWORK_SYSTEM_PROFILE_KEY,
-                REG_VALUE_SYSTEM_RESPONSIVENESS,
-                0,
             )
         })?;
         info!("Network throttling disabled");
@@ -868,7 +859,7 @@ impl NetworkBooster {
         Ok(())
     }
 
-    /// Restore original DNS settings
+    /// Restore original network, QoS, and firewall settings from saved snapshots.
     pub fn restore(&mut self) -> Result<()> {
         info!("Restoring original network settings");
         // Direct shutdown/cleanup callers must not discard an existing record
@@ -1024,6 +1015,10 @@ fn cleanup_system_state(
 
     // 9. Restore system optimizer settings (MMCSS, Game Bar, fullscreen opts, Game Mode, power plan)
     crate::system_optimizer::cleanup_for_uninstall();
+
+    // 9b. Revert all applied Windows optimizations from optimizations.rs so
+    // uninstall does not strand disabled security, update, or service settings.
+    crate::optimizations::cleanup_for_uninstall();
 
     // 10. Recover TSO/IPv6 adapter settings if they were left disabled by a crash
     crate::vpn::recover_tso_on_startup();

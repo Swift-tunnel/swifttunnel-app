@@ -45,10 +45,7 @@ fn system_storage() -> SystemStorage {
     })
 }
 
-pub(crate) fn ram_clean_skip_reason() -> Option<&'static str> {
-    storage_skip_reason(system_storage())
-}
-
+#[cfg(test)]
 fn storage_skip_reason(storage: SystemStorage) -> Option<&'static str> {
     match storage {
         SystemStorage::Local => None,

@@ -23,11 +23,70 @@ pub const POWER: u32 = 0x1057eb71;
 pub const VSYNC: u32 = 0x00a879cf;
 pub const FPS: u32 = 0x10835002;
 pub const QUEUE: u32 = 0x007ba09e;
-const IDS: [u32; 4] = [POWER, VSYNC, FPS, QUEUE];
+/// Threaded Optimization (`2` = Off; On/Auto regress Roblox D3D11 1% lows).
+pub const THREADED_OPTIMIZATION: u32 = 0x20c1221e;
+/// Texture Filtering Quality (`0x14` = High Performance).
+pub const TEXTURE_FILTERING_QUALITY: u32 = 0x00ce2691;
+/// Shader Cache Size (`0xFFFFFFFF` = Unlimited).
+pub const SHADER_CACHE_SIZE: u32 = 0x00ac8497;
+/// Preferred Refresh Rate (`1` = Highest available).
+pub const PREFERRED_REFRESH_RATE: u32 = 0x0064b541;
+
+const IDS: [u32; 8] = [
+    POWER,
+    VSYNC,
+    FPS,
+    QUEUE,
+    THREADED_OPTIMIZATION,
+    TEXTURE_FILTERING_QUALITY,
+    SHADER_CACHE_SIZE,
+    PREFERRED_REFRESH_RATE,
+];
+
+/// Recommended A/B-verified Roblox D3D11 DRS settings.
+/// `cpu_bound = true` selects `MaxPreRenderedFrames = 2` (+145 avg / +169 1% low
+/// on CPU-bound GPUs); `cpu_bound = false` selects `1` for GPU-bound systems.
+pub fn recommended_roblox_changes(cpu_bound: bool) -> Vec<DriverChange> {
+    vec![
+        DriverChange {
+            id: POWER,
+            value: Some(1), // Prefer Maximum Performance
+        },
+        DriverChange {
+            id: VSYNC,
+            value: Some(0x08416747), // Force Off
+        },
+        DriverChange {
+            id: FPS,
+            value: Some(0), // FrameRateLimiterV3 Off
+        },
+        DriverChange {
+            id: QUEUE,
+            value: Some(if cpu_bound { 2 } else { 1 }),
+        },
+        DriverChange {
+            id: THREADED_OPTIMIZATION,
+            value: Some(2), // Off — On/Auto regress Roblox D3D11
+        },
+        DriverChange {
+            id: TEXTURE_FILTERING_QUALITY,
+            value: Some(0x14), // High Performance
+        },
+        DriverChange {
+            id: SHADER_CACHE_SIZE,
+            value: Some(0xFFFFFFFF), // Unlimited
+        },
+        DriverChange {
+            id: PREFERRED_REFRESH_RATE,
+            value: Some(1), // Highest available
+        },
+    ]
+}
+
 fn validate(changes: &[DriverChange], expected: &[DriverSetting]) -> Result<(), String> {
     if changes.is_empty()
-        || changes.len() > 4
-        || expected.len() != 4
+        || changes.len() > IDS.len()
+        || expected.len() != IDS.len()
         || IDS
             .iter()
             .any(|id| expected.iter().filter(|s| s.id == *id).count() != 1)
@@ -44,6 +103,12 @@ fn validate(changes: &[DriverChange], expected: &[DriverSetting]) -> Result<(), 
                 VSYNC => matches!(v, 0x60925292 | 0x08416747 | 0x47814940),
                 FPS => v <= 1023,
                 QUEUE => v <= 4,
+                THREADED_OPTIMIZATION => matches!(v, 0 | 1 | 2),
+                TEXTURE_FILTERING_QUALITY => {
+                    matches!(v, 0x00000000 | 0x0000000A | 0x00000014 | 0xFFFFFFF6)
+                }
+                SHADER_CACHE_SIZE => v == 0 || v == 0xFFFFFFFF || v <= 102_400,
+                PREFERRED_REFRESH_RATE => matches!(v, 0 | 1),
                 _ => false,
             };
             if !valid {
@@ -70,6 +135,20 @@ pub fn apply(
 ) -> Result<DriverProfile, String> {
     validate(&changes, &expected)?;
     platform::apply(&changes, &expected)
+}
+
+/// Inspect the current Roblox NVIDIA profile and apply the vetted 8-setting
+/// D3D11 performance preset (`ThreadedOptimization=Off`, `PreferMaxPerf`, etc.).
+pub fn apply_recommended_roblox_profile(cpu_bound: bool) -> Result<DriverProfile, String> {
+    let current = platform::read()?;
+    if !current.writable {
+        return Err(current
+            .reason
+            .unwrap_or_else(|| "NVIDIA Roblox profile is not writable.".into()));
+    }
+    let changes = recommended_roblox_changes(cpu_bound);
+    validate(&changes, &current.settings)?;
+    platform::apply(&changes, &current.settings)
 }
 
 #[cfg(windows)]
@@ -414,6 +493,37 @@ mod tests {
             .is_err()
         );
     }
+    #[test]
+    fn recommended_roblox_preset_validates_for_cpu_and_gpu_bound_profiles() {
+        let cpu_changes = recommended_roblox_changes(true);
+        assert_eq!(cpu_changes.len(), IDS.len());
+        assert!(validate(&cpu_changes, &expected()).is_ok());
+        assert_eq!(
+            cpu_changes
+                .iter()
+                .find(|c| c.id == QUEUE)
+                .and_then(|c| c.value),
+            Some(2)
+        );
+        assert_eq!(
+            cpu_changes
+                .iter()
+                .find(|c| c.id == THREADED_OPTIMIZATION)
+                .and_then(|c| c.value),
+            Some(2)
+        );
+
+        let gpu_changes = recommended_roblox_changes(false);
+        assert!(validate(&gpu_changes, &expected()).is_ok());
+        assert_eq!(
+            gpu_changes
+                .iter()
+                .find(|c| c.id == QUEUE)
+                .and_then(|c| c.value),
+            Some(1)
+        );
+    }
+
     #[test]
     #[ignore = "Read-only probe of the local NVIDIA driver, never writes a profile"]
     fn local_driver_read_only_probe() {
